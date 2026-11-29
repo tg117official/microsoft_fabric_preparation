@@ -1,33 +1,44 @@
-# Session 7 — Delta Schema Enforcement and Evolution
+# What we’ll cover
 
-An eComSphere orders feed sends two unexpected changes. One batch sends a nested value where the table expects a number. Another batch adds a sales channel. You’ll test each write and prove what happened to the table.
+- **Schema** defines the table’s columns and types. The eComSphere target expects an integer `order_amount`.
 
-A **schema** describes the columns and their data types. **Schema enforcement** checks whether an incoming write fits the table’s schema. **Schema evolution** allows a supported change, such as adding a column that the team has agreed to keep.
+- **Schema drift** happens when the source changes unexpectedly, such as sending a nested amount or adding `sales_channel`.
+
+- **Schema enforcement** checks writes against the target. You’ll test both batches and verify that rejected writes leave the table intact.
+
+- **Schema evolution** applies a supported, approved schema change. You’ll append the batch with `sales_channel` and inspect what older orders show.
+
+- **Why it matters.** Reports and applications depend on predictable columns and types. When the source changes, decide whether to accept it, transform the input, or reject the batch.
 
 ```mermaid
-flowchart TD
-    A["Seed two orders"] --> B["Try an incompatible type"]
-    B --> C["Try an extra column"]
+flowchart LR
+    A["Seed two orders"] --> B["Reject type change"]
+    B --> C["Reject extra column"]
     C --> D["Approve and retry"]
     D --> E["Verify four orders"]
 ```
 
 | Incoming change | Write setting | Expected result |
-|---|---|---|
+| - | - | - |
 | Integer amount becomes a nested object | `mergeSchema=false` | Rejected. The target keeps its two rows and two columns. |
 | A batch adds `sales_channel` | `mergeSchema=false` | Rejected. The target still has two rows and two columns. |
 | Retry the same `sales_channel` batch | `mergeSchema=true` | Two rows are appended. The new column appears and older rows show `NULL`. |
 
-## Start here
+---
 
-1. Open your Fabric Trial workspace. If you need one, select **Workspaces → + New workspace → Advanced → Workspace type → Fabric Trial capacity → Apply**.
-2. Open a Lakehouse reserved for training. To create one, open the workspace and select **+ New item → Lakehouse**, enter `LH_Fabric_Labs`, then select **Create**.
-3. Open the Lakehouse and select **Analyze data with → Notebook → New**. Name the notebook `NB_S07_Delta_Schema` and use **PySpark (Python)**. In the notebook explorer, confirm that the intended Lakehouse has the pin marking it as the default. If you change the default after starting Spark, restart the Spark session before running Cell 1.
-4. Put each code block in its own cell. Run the cells individually. Cells 2 and 4 intentionally show red errors, then Cells 3 and 5 verify the table.
+# Start here
 
-### Cell 1 — Seed the target and both incoming batches
+1. **Workspace.** Open your Fabric Trial workspace. To create one, follow **Workspaces → + New workspace → Advanced → Workspace type → Fabric Trial capacity → Apply**.
 
-This cell writes two starting orders to the lab table `s07_orders_lab` and prepares two incoming DataFrames in memory. Run it only in your training Lakehouse. On a restart, `overwriteSchema` restores the original two-column schema and overwrite mode restores the two starting rows. The first cell may take a little longer while Spark starts.
+2. **Lakehouse.** Open your training Lakehouse or use **+ New item → Lakehouse → `LH_Fabric_Labs` → Create**. Use a lab Lakehouse where you can create and write tables.
+
+3. **Notebook.** In the Lakehouse ribbon, select **Analyze data with → Notebook → New**. Name it `NB_S07_Delta_Schema` and use **PySpark (Python)**. If the Lakehouse is missing from the notebook explorer, use **Add lakehouse** and select it. Check the pin beside the intended Lakehouse. If you change the default after Spark starts, restart Spark before Cell 1.
+
+4. **Run cells individually.** Use one notebook cell per code block. Cells 2 and 4 intentionally fail. Verify the table in Cells 3 and 5.
+
+## Cell 1 Seed the two target orders
+
+This cell creates or resets `s07_orders_lab` in your default training Lakehouse. Look under **Tables → dbo** if Lakehouse schemas are enabled, or directly under **Tables** otherwise. Overwrite mode restores the original rows and `overwriteSchema` restores the two-column schema. Spark may take longer to start on the first run.
 
 ```python
 table_name = "s07_orders_lab"
@@ -36,16 +47,6 @@ base_schema = "order_id INT, order_amount INT"
 starting_orders = spark.createDataFrame(
     [(1001, 500), (1002, 750)],
     base_schema
-)
-
-wrong_type_batch = spark.createDataFrame(
-    [(1003, (900, "INR"))],
-    "order_id INT, order_amount STRUCT<amount: INT, currency: STRING>"
-)
-
-new_column_batch = spark.createDataFrame(
-    [(1004, 800, "Web"), (1005, 950, "App")],
-    base_schema + ", sales_channel STRING"
 )
 
 (starting_orders.write
@@ -67,20 +68,27 @@ spark.table(table_name).printSchema()
 spark.table(table_name).orderBy("order_id").show()
 ```
 
-| order_id (INT) | order_amount (INT) |
-|---:|---:|
+**Expected result.** Two orders with integer amounts. `target_state()` reads the saved schema and rows for later checks.
+
+| `order_id` (INT) | `order_amount` (INT) |
+| -: | -: |
 | 1001 | 500 |
 | 1002 | 750 |
 
-You now have a baseline of **two rows and two columns**. The incoming batches are still in memory. The `target_state()` helper will read the persisted table afresh for each comparison.
+---
 
-## Task 1 — Reject a nested amount in an integer column
+# Task 1 Reject a nested amount in an integer column
 
-**Purpose.** See how Delta protects an existing column’s data type. Order `1003` carries a value with two named fields, `amount` and `currency`. The target’s `order_amount` holds a single integer.
+**Before the write.** The target stores integers in `order_amount`, such as `500` for order `1001`. Incoming order `1003` sends `{amount: 900, currency: "INR"}` in that field.
 
-### Cell 2 — Inspect the incoming type and attempt the write
+## Cell 2 Build and append order 1003 with a nested amount
 
 ```python
+wrong_type_batch = spark.createDataFrame(
+    [(1003, (900, "INR"))],
+    "order_id INT, order_amount STRUCT<amount: INT, currency: STRING>"
+)
+
 wrong_type_batch.printSchema()
 wrong_type_batch.show(truncate=False)
 
@@ -91,24 +99,42 @@ wrong_type_batch.show(truncate=False)
     .saveAsTable(table_name))
 ```
 
-**Expected result.** The write fails. The printed input schema shows `order_amount` as a `struct` with two fields. Look for an incompatible type or a failed field merge involving `order_amount`. The exact error text can vary. A permissions, connection, or missing-table error needs to be resolved before continuing.
+**Expected result.** Spark shows `order_amount` as a `struct`, then rejects the append. Look for a field-merge or incompatible-type error involving `order_amount`. The local run returned `DELTA_FAILED_TO_MERGE_FIELDS`. After the expected error, run **Cell 3**. Resolve other errors first.
 
-### Cell 3 — Verify the original orders and schema
+## Cell 3 Verify the original orders and schema
 
 ```python
 assert target_state() == starting_state, "The target differs from the starting state."
 spark.table(table_name).orderBy("order_id").show()
 ```
 
-You still see orders `1001` and `1002`. The assertion compares the schema and every row, so an unchanged count alone cannot pass the check. If the source adopts this nested format intentionally, agree on how to extract the amount and retain the currency before loading it.
+**Expected result.** The assertion passes and these rows are displayed.
 
-## Task 2 — Reject an unapproved new column
+| `order_id` (INT) | `order_amount` (INT) |
+| -: | -: |
+| 1001 | 500 |
+| 1002 | 750 |
 
-**Purpose.** Isolate a different schema change. This batch keeps both existing column types and adds a third column, `sales_channel`. Before this step, the target still has two rows and two columns.
+If the source adopts this format, agree on how to extract the amount and retain the currency before loading it.
 
-### Cell 4 — Append with schema evolution disabled
+---
+
+# Task 2 Reject an unapproved new column
+
+**Before the write.** Both existing types match. The difference is the extra column.
+
+| Target | Incoming batch |
+| - | - |
+| `order_id INT`, `order_amount INT` | `order_id INT`, `order_amount INT`, **`sales_channel STRING`** |
+
+## Cell 4 Build and append the batch with an extra column
 
 ```python
+new_column_batch = spark.createDataFrame(
+    [(1004, 800, "Web"), (1005, 950, "App")],
+    base_schema + ", sales_channel STRING"
+)
+
 new_column_batch.printSchema()
 new_column_batch.orderBy("order_id").show()
 
@@ -119,9 +145,9 @@ new_column_batch.orderBy("order_id").show()
     .saveAsTable(table_name))
 ```
 
-**Expected result.** The write fails with a schema mismatch. The incoming schema contains `sales_channel` and the target schema has no such column.
+**Expected result.** The preview shows `1004` (Web) and `1005` (App). Delta rejects the append because `sales_channel` is outside the target schema. The local run returned `DELTA_METADATA_MISMATCH`. After the schema mismatch, run **Cell 5**.
 
-### Cell 5 — Verify the target still has two columns
+## Cell 5 Verify the rejected append left the target intact
 
 ```python
 assert target_state() == starting_state, "The target differs from the starting state."
@@ -129,13 +155,20 @@ spark.table(table_name).printSchema()
 spark.table(table_name).orderBy("order_id").show()
 ```
 
-The target still has its original rows and schema. The team can now decide whether this column belongs in the table.
+**Expected result.** The assertion passes. Spark displays these two columns and rows.
 
-## Task 3 — Add the approved column and verify old and new rows
+| `order_id` (INT) | `order_amount` (INT) |
+| -: | -: |
+| 1001 | 500 |
+| 1002 | 750 |
 
-**Purpose.** Retry the same two rows with `mergeSchema=true` for this write. Before running it, predict the value of `sales_channel` on an order that already exists.
+---
 
-### Cell 6 — Allow schema evolution for this append
+# Task 3 Add the approved column and verify old and new rows
+
+**Purpose.** Retry orders `1004` (Web) and `1005` (App) from Cell 4 with `mergeSchema=true`. Predict what `sales_channel` will show for existing orders `1001` and `1002`. Cell 6 uses `new_column_batch` from Cell 4. Run both cells in the same Spark session.
+
+## Cell 6 Allow schema evolution for this append
 
 ```python
 assert target_state() == starting_state, "Run Cell 1 to restart the lab."
@@ -147,9 +180,9 @@ assert target_state() == starting_state, "Run Cell 1 to restart the lab."
     .saveAsTable(table_name))
 ```
 
-The write should succeed. Delta adds the column and appends the two incoming orders.
+**Expected result.** The append succeeds and adds `sales_channel`. Run **Cell 7** to verify the rows.
 
-### Cell 7 — Prove the new schema and all four rows
+## Cell 7 Prove the new schema and all four rows
 
 ```python
 final_schema, final_rows = target_state()
@@ -169,8 +202,10 @@ spark.table(table_name).printSchema()
 spark.table(table_name).orderBy("order_id").show()
 ```
 
+**Expected result.** Four rows and a nullable `sales_channel` column.
+
 | order_id (INT) | order_amount (INT) | sales_channel (STRING) |
-|---:|---:|---|
+| -: | -: | - |
 | 1001 | 500 | NULL |
 | 1002 | 750 | NULL |
 | 1004 | 800 | Web |
@@ -180,15 +215,22 @@ The old orders show `NULL` because their records had no sales-channel value. Pop
 
 `mergeSchema` controls schema evolution for this append. Delta SQL `MERGE` matches rows by a key and can update or insert them. If you want to repeat the exercise or your Spark session has restarted, begin at Cell 1 and run the cells in order.
 
-## Active recall
+---
+
+# Active recall
 
 1. What does schema enforcement check when you append to a Delta table?
+
 2. Why did the extra column need a different response from the nested `order_amount`?
+
 3. Why do existing orders show `NULL`, and what would you need to fill those values?
 
-## References
+# References
 
 - [Schema evolution for Delta tables](https://learn.microsoft.com/en-us/fabric/data-engineering/delta-lake-schema-evolution)
+
 - [Create a Fabric Trial workspace](https://learn.microsoft.com/en-us/fabric/data-engineering/tutorial-lakehouse-get-started)
+
 - [Create a Lakehouse](https://learn.microsoft.com/en-us/fabric/data-engineering/create-lakehouse)
+
 - [Explore Lakehouse data with a notebook](https://learn.microsoft.com/en-us/fabric/data-engineering/lakehouse-notebook-explore)
