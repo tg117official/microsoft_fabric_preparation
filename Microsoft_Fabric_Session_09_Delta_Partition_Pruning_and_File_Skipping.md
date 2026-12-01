@@ -9,9 +9,9 @@ The eComSphere analyst often filters orders by ID, date, or both. Which files ca
 |---|---|
 | 0–15 min | Set up the notebook and create two tables with the same orders. |
 | 15–28 min | Use min/max values to rule out files in the unpartitioned table. |
-| 28–42 min | Query Monday’s orders and find the partition filter in the Spark plan. |
-| 42–53 min | Combine a date filter and an order-ID filter and explain the remaining candidate. |
-| 53–60 min | Discuss when partitioning helps and review the FAQ. |
+| 28–45 min | Query Monday’s orders, find the partition filter, and run the date-and-region examples. |
+| 45–55 min | Combine a date filter and an order-ID filter and explain the remaining candidate. |
+| 55–60 min | Discuss when partitioning helps and review the FAQ. |
 
 [Setup](#setup) · [FAQ](#faq)
 
@@ -20,16 +20,17 @@ The eComSphere analyst often filters orders by ID, date, or both. Which files ca
 1. **Workspace.** Open a workspace on an active Fabric Trial capacity where you can create tables and run Spark.
 2. **Lakehouse.** Open a training Lakehouse. To create one, use **+ New item → Lakehouse**, enter a name, and select **Create**.
 3. **Notebook.** From the Lakehouse ribbon, choose **Analyze data with → Notebook → New**. Use **PySpark (Python)**. Confirm the training Lakehouse is pinned as the default. If you change it after Spark has started, restart the Spark session.
-4. **Run the cells.** Paste each Python block into its own notebook cell. Run Cells 0–6 in order. To replay the lab in the same session, start at Cell 1 for two new tables.
+4. **Run the cells.** Paste each Python block into its own notebook cell. Run Cells 0–8 in order. To replay the lab in the same session, start at Cell 1 for new lab tables.
 
 ### Cell 0 — Define the inspection helpers
 
-Run once per Spark session. Later cells call these helpers to show table layout, build the same date query for either table, and read the file statistics and partition values.
+Run once per Spark session. Later cells call these helpers to show table layout, build the same date query for either table, read the file statistics, and compare each query’s scan with the table state. The scan helper reads a metric from the Spark plan that just ran. If the runtime does not expose it to the notebook, the helper points you to Spark UI.
 
 ```python
 from datetime import date
 from uuid import uuid4
 
+from py4j.protocol import Py4JError
 from pyspark.sql import functions as F
 
 def table_detail(table_name):
@@ -39,6 +40,7 @@ def show_layout(table_name):
     detail = table_detail(table_name)
     print(f"{table_name} | partitions: {detail['partitionColumns']} "
           f"| active files: {detail['numFiles']}")
+    print(f"  location: {detail['location']}")
 
 def orders_for_date(table_name, day):
     return spark.sql(f"""
@@ -84,9 +86,54 @@ def file_candidates(ranges, order_id, day=None):
             outside_range, "Skip by min/max"
         )
     return ranges.withColumn("decision", decision.otherwise("May read"))
+
+def table_state(table_name):
+    detail = table_detail(table_name)
+    history = spark.sql(f"DESCRIBE HISTORY {table_name} LIMIT 1").first()
+    return history["version"], detail["numFiles"], detail["location"]
+
+def scan_file_count(query):
+    # Read metrics from this query's completed Spark scan.
+    try:
+        nodes = [query._jdf.queryExecution().executedPlan()]
+        counts = []
+        while nodes:
+            node = nodes.pop()
+            kind = node.getClass().getSimpleName()
+            if kind == "AdaptiveSparkPlanExec":
+                nodes.append(node.executedPlan())
+                continue
+            if kind.endswith("QueryStageExec"):
+                nodes.append(node.plan())
+                continue
+            if "Scan" in kind and node.metrics().contains("numFiles"):
+                counts.append(node.metrics().apply("numFiles").value())
+            children = node.children().iterator()
+            while children.hasNext():
+                nodes.append(children.next())
+        return counts[0] if len(counts) == 1 else None
+    except (AttributeError, NotImplementedError, Py4JError):
+        return None
+
+def show_query_evidence(table_name, query):
+    before = table_state(table_name)
+    rows = query.collect()
+    scanned = scan_file_count(query)
+    after = table_state(table_name)
+
+    print("Table:", table_name)
+    print("Location:", before[2])
+    print(f"Before: version {before[0]}, {before[1]} active files")
+    print("Rows:", [tuple(row) for row in sorted(rows, key=lambda row: row.order_id)])
+    if scanned is None:
+        print("Files read: metric unavailable. Check this query in Spark UI.")
+    else:
+        print(f"Files read: {scanned} out of {before[1]} active files")
+    print(f"After:  version {after[0]}, {after[1]} active files")
+    print("Version, active file count, and location unchanged:", before == after)
 ```
 
-**Expected result.** The cell defines the helpers and produces no output. The log helper is for this fresh, append-only lab table. A production table can also record file removals and checkpoints, so reading its JSON additions alone would not give you its current file list.
+**Expected result.** The cell defines the helpers and produces no output. The query helper collects only the few rows in this lab. **Active files** are files in the current Delta version. The count excludes transaction log files and data files retired by older writes. The log helper is for these fresh, append-only lab tables. A production table can also record file removals and checkpoints, so reading its JSON additions alone would not give you its current file list.
 
 ### Cell 1 — Create the same orders in two layouts
 
@@ -158,12 +205,11 @@ The helper applies the min/max rule to actual file metadata. Its output shows **
 ### Cell 3 — Look up order 1202
 
 ```python
-spark.table(plain_table).where(
-    F.col("order_id") == wanted_order
-).select("order_id", "order_date", "order_amount").show()
+order_lookup = spark.table(plain_table).where(F.col("order_id") == wanted_order)
+show_query_evidence(plain_table, order_lookup)
 ```
 
-**Expected result.** One row. Order **1202** was placed on **2026-12-02** for **850**. The result confirms the match. The range table above explains why the other two files could be skipped.
+**Expected result.** One row. Order **1202** was placed on **2026-12-02** for **850**. The query reads **1 of 3 active files** when the runtime exposes the scan metric. The before and after states both show **version 2, three active files, and the same location**. The min/max table explains why the other two files can be skipped.
 
 **Optional · Check the actual scan.** From the Fabric notebook’s monitoring menu, open **Spark UI**. In **SQL / DataFrame**, open the execution for Cell 3 and check the file scan for **number of files read**, if shown. Compare that number with the three active files from Cell 1. The range table predicts one candidate file.
 
@@ -186,14 +232,11 @@ flowchart LR
 plain_monday = orders_for_date(plain_table, monday)
 partitioned_monday = orders_for_date(date_table, monday)
 
-print("Unpartitioned table")
-plain_monday.show()
-
-print("Partitioned table")
-partitioned_monday.show()
+show_query_evidence(plain_table, plain_monday)
+show_query_evidence(date_table, partitioned_monday)
 ```
 
-**Expected result.** Both return the following three rows.
+**Expected result.** Both return the following three rows. The unpartitioned table can read **1 of 3** files using date statistics. The date-partitioned table reads **2 of 6** files from the Monday partition. The unpartitioned table stays at **version 2** with three active files. The date-partitioned table stays at **version 1** with six active files. Both keep their original locations.
 
 | order_id | order_date | order_amount |
 |---:|---|---:|
@@ -215,13 +258,59 @@ partitioned_monday.explain("formatted")
 
 The result rows show **what matched**. The partition filter in the scan plan shows **how Spark can narrow the read**. The unpartitioned table can still benefit from file statistics. To measure the number of files read, check the runtime scan metrics.
 
+### Cell 6 — Create a table partitioned by date and region
+
+A table with one partition column has one folder per distinct value. With two partition columns, each date and region combination present in the data gets its own subfolder, such as `order_date=2026-11-30/region=West/`.
+
+```python
+region_table = f"s09_orders_by_date_region_{suffix}"
+regional_orders = [
+    (1001, monday, 500, "East"),
+    (1002, monday, 750, "West"),
+    (1101, tuesday, 450, "East"),
+    (1102, tuesday, 800, "West"),
+]
+
+(spark.createDataFrame(regional_orders, schema + ", region STRING").coalesce(1)
+ .write.format("delta").partitionBy("order_date", "region").saveAsTable(region_table))
+
+show_layout(region_table)
+```
+
+**Expected result.** Four active files at the printed table location, one per date and region combination. The layout shows `['order_date', 'region']`.
+
+### Cell 7 — Compare three filters on the two-column table
+
+```python
+regional = spark.table(region_table)
+on_monday = F.col("order_date") == F.lit(monday)
+in_west = F.col("region") == "West"
+
+print("Date only")
+show_query_evidence(region_table, regional.where(on_monday))
+
+print("Region only")
+show_query_evidence(region_table, regional.where(in_west))
+
+print("Date and region")
+show_query_evidence(region_table, regional.where(on_monday & in_west))
+```
+
+| Filter | Partitions that match | Order IDs | Expected files read |
+|---|---|---|---:|
+| Monday | Monday/East and Monday/West | 1001, 1002 | 2 of 4 |
+| West | Monday/West and Tuesday/West | 1002, 1102 | 2 of 4 |
+| Monday and West | Monday/West | 1002 | 1 of 4 |
+
+**Before and after.** All three queries leave **version 0, four active files, and the same location**. Spark can prune by `region` alone even though it is the second partition column.
+
 ---
 
 ## Task 3 — Use both techniques on one query
 
 Ask for **order 1003 on Monday, 2026-11-30**, on the partitioned table. The date lets Delta rule out Tuesday and Wednesday. Monday still has two files. Their ID ranges give Delta another way to narrow the read.
 
-### Cell 6 — Inspect the candidates and run the combined query
+### Cell 8 — Inspect the candidates and run the combined query
 
 ```python
 wanted_day = monday
@@ -231,10 +320,11 @@ file_candidates(order_id_ranges(date_table), wanted_order, wanted_day).select(
     "partition_date", "min_order_id", "max_order_id", "decision"
 ).orderBy("partition_date", "min_order_id").show(truncate=False)
 
-spark.table(date_table).where(
+combined_query = spark.table(date_table).where(
     (F.col("order_date") == F.lit(wanted_day))
     & (F.col("order_id") == wanted_order)
-).select("order_id", "order_date", "order_amount").show()
+)
+show_query_evidence(date_table, combined_query)
 ```
 
 | Which files? | How many? | What the metadata tells you |
@@ -243,7 +333,7 @@ spark.table(date_table).where(
 | Monday, ID range 1001–1001 | 1 | Order 1003 is outside the file’s range. File skipping can rule it out. |
 | Monday, ID range 1002–1003 | 1 | The requested ID is in range. This file may contain the order. |
 
-**Expected result.** The helper labels four files **Skip partition**, one file **Skip by min/max**, and one file **May read**. The Spark query returns **1003 · 2026-11-30 · 900**. The decisions come from the table’s Delta log. To check the measured scan count, use Spark UI for the final query in Cell 6 if the file metric is shown.
+**Expected result.** The helper labels four files **Skip partition**, one file **Skip by min/max**, and one file **May read**. The Spark query returns **1003 · 2026-11-30 · 900** and should read **1 of 6 active files**. The before and after states both show **version 1, six active files, and the same location**. The helper’s candidate labels come from the Delta log. The scan count comes from the query that actually ran.
 
 ## When should you partition a table?
 
@@ -260,8 +350,11 @@ Fabric collects statistics for the first **32 columns** by default, subject to t
 **What if a file has a range of 1001–1203 and I request 1202?**  
 The range overlaps the filter, so min/max alone cannot rule the file out. A closer grouping of similar IDs can give files narrower ranges.
 
-**Does EXPLAIN give the exact number of files Spark read?**  
-The plan shows the partition filter. Actual file counts are runtime metrics. The min/max table in this lab explains which files qualify for skipping.
+**Why might the notebook say “metric unavailable”?**  
+Some Spark runtimes expose different scan metrics. Open the query in **Spark UI → SQL / DataFrame** and look for the file scan’s **number of files read**. If the runtime does not expose a file count there either, report the candidate count from the Delta log as an estimate.
+
+**Do I have to filter on the first partition column?**  
+No. On a table partitioned by date and region, a region-only filter can skip the other regions across all dates.
 
 **Can both kinds of skipping help the same query?**  
 Yes. A date filter can narrow the partitions and an order ID filter can help rule out individual files within the remaining data.
