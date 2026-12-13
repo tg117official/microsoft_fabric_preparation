@@ -2,58 +2,77 @@
 
 **60 minutes · Azure Database for MySQL · Fabric pipeline · Lakehouse · Notebook · SQL analytics endpoint**
 
-eComSphere keeps its operational data in 12 MySQL tables. One pipeline per table means 12 pipelines, 12 copy queries, and 12 edits every time a rule changes. Today you build one pipeline that reads a control table and loads every table that is switched on. Each run also writes one audit row per table, so you can see what it did.
+## Today at a glance
 
-**By the end** one pipeline loads the tables listed in `meta.pipeline_config`. Run 1 loads 4 tables (33 rows). After one `UPDATE`, Run 2 loads all 12 tables with no pipeline change, and the audit table shows 59 rows loaded and 49 new versions.
+**The problem**
+
+- eComSphere keeps its data in 12 MySQL tables.
+- One pipeline per table means 12 pipelines to build.
+- Every time a rule changes, you edit all 12.
+
+**What you build**
+
+- One pipeline that loads every table marked **on** in a control table. A control table is a list that tells the pipeline what to do.
+- An audit table. After each run it holds one row per table that shows what the run did.
+
+**What you will see**
+
+| Run | Tables loaded | Result |
+|---|---:|---|
+| Run 1 | 4 | 33 rows loaded |
+| One `UPDATE` | | Switches on the other 8 tables. The pipeline doesn't change. |
+| Run 2 | 12 | 59 rows loaded, 49 of them new versions |
+
+**Three approaches, one after the other**
+
+| Approach | Pipelines to build | To change a rule | What it still can't do |
+|---|---:|---|---|
+| **1. One pipeline per table.** You don't build this today. | 12 | Edit 12 pipelines | Nothing is shared, so every change costs 12 edits. |
+| **2. One pipeline and a control table.** Steps 2–11. | 1 | Edit 1 row | Show how many rows each table loaded. |
+| **3. Add an audit table.** Steps 12–14. | 1 | Edit 1 row | Record a table that failed. Session 17 adds that. |
 
 | Time | What you do | Section |
 |---|---|---|
-| 0–5 min | See why one pipeline per table doesn't scale | [From one pipeline per table to one for all](#from-one-pipeline-per-table-to-one-for-all) |
+| 0–5 min | Read the plan and the words you will see | [What you will build](#what-you-will-build) |
 | 5–10 min | Seed the 12 source tables and create the control tables | [Steps 1–2](#step-1--seed-the-12-source-tables) |
 | 10–17 min | Create the two notebooks | [Steps 3–4](#step-3--create-the-plan-notebook) |
-| 17–30 min | Build the pipeline | [Steps 5–7](#step-5--create-the-pipeline-and-read-the-plan) |
-| 30–36 min | Run 1: load four tables | [Step 8](#step-8--run-1-load-four-tables) |
-| 36–41 min | Add the audit and switch on the other eight tables | [Steps 9–10](#step-9--add-the-audit-to-the-finish-notebook) |
-| 41–52 min | Run 2: load all 12 tables and read the audit | [Step 11](#step-11--run-2-load-all-12-tables) |
+| 17–30 min | Build the pipeline | [Steps 5–10](#step-5--create-the-pipeline-and-read-the-run-plan) |
+| 30–36 min | Run 1: load four tables | [Step 11](#step-11--run-1-load-four-tables) |
+| 36–41 min | Add the audit and switch on the other eight tables | [Steps 12–13](#step-12--add-the-audit-to-the-finish-notebook) |
+| 41–52 min | Run 2: load all 12 tables and read the audit | [Step 14](#step-14--run-2-load-all-12-tables) |
 | 52–60 min | Recall questions and FAQ | [Check your understanding](#check-your-understanding) |
 
-## From one pipeline per table to one for all
+## What you will build
 
-You build this in three rungs. Each rung fixes a problem in the one before.
+| Object | What it is | Why it exists |
+|---|---|---|
+| `lh_ecomsphere_s16` | A Lakehouse | One place that the notebooks and the pipeline all read and write |
+| `meta.pipeline_config` | The **control table**. One row per source table: where it comes from, where it goes, the columns to hash, the overlap, and an on/off switch | The one place you edit to change what loads |
+| `meta.cdc_watermark` | The **watermark table**. One row per source table | Remembers how far each table has been loaded. The pipeline changes it, not you. |
+| `meta.run_plan` | The **run plan**: today's list of tables to load | A pipeline can read a list but can't join two tables, so a notebook joins them |
+| `nb_s16_setup`, `nb_s16_plan`, `nb_s16_finish` | Three notebooks | Create the control tables, build the run plan, and move the watermarks and write the audit |
+| `pl_s16_ingest_mysql` | The pipeline | Builds the run plan, copies each table, then runs the finish notebook |
+| `dbo.bronze_*` | One Bronze table per source table | Keeps every row version exactly as it arrived |
+| `governance.pipeline_run_audit` | The **audit table** | A permanent record of what each run did, one row per table |
 
-| Rung | Approach | What goes wrong | Where you see it |
-|---:|---|---|---|
-| 1 | **One pipeline per table.** Copy the same pipeline 12 times and change the table name and columns. | 12 pipelines and 12 queries to keep in step. A new overlap rule or a new lineage column means 12 edits. A new table means a new pipeline. | You don't build this. The table below shows the cost. |
-| 2 | **One pipeline and a control table.** The pipeline reads a list of tables and runs the same copy for each one. | A run succeeds, but you can't tell how many rows each table loaded without opening every copy. | Step 8, Run 1 |
-| 3 | **Add an audit table.** Each run writes one row per table: its window, rows loaded, and new versions. | Failures and retries need more than an audit. Session 17 covers them. | Step 11, Run 2 |
-
-What rung 1 costs for 12 tables:
-
-| Change | Pipelines to edit at rung 1 | Rows to edit at rung 2 |
-|---|---:|---:|
-| Add a table | 1 new pipeline | 1 row in `meta.pipeline_config` |
-| Switch a table off | 1 pipeline | 1 row |
-| Change an overlap | 1 pipeline | 1 row |
-| Add a lineage column | 12 | 0 rows. Edit the Copy activity once. |
-
-The terms you'll use today:
-
-- **Metadata-driven** means the pipeline reads what to load from tables, not from values typed into activities.
-- **`meta.pipeline_config`** is the control table you edit. It has one row per source table: where it comes from, where it goes, the columns to hash, the overlap, and an on/off switch.
-- **`meta.cdc_watermark`** is the state table the pipeline maintains. It has one row per table: the time up to which the table has been loaded.
-- **`meta.run_plan`** is today's work list. A notebook builds it at the start of each run from the two tables above.
-- A **ForEach** activity repeats the activities inside it once for each item in a list. Inside it, `@item()` is the current item.
-- A **new version** is a Bronze row whose `record_hash` Bronze has never received before. Overlap windows load repeats. A repeat is not a new version.
-- The **audit table**, `governance.pipeline_run_audit`, is the permanent record of what each run did.
+| Term | What it means |
+|---|---|
+| **Metadata-driven** | The pipeline reads what to load from tables, not from values typed into activities. |
+| **Watermark** | The `updated_at` time up to which a table is already loaded. |
+| **Overlap** | Each run reads a few minutes again, in case a row was committed late. The repeats are expected. |
+| **Window** | The range of `updated_at` values one run reads. It starts at the watermark minus the overlap. It ends at the newest `updated_at` in the table. |
+| **`record_hash`** | A fingerprint of a row's values. If any value changes, the fingerprint changes. |
+| **New version** | A Bronze row whose `record_hash` Bronze has never received before. A repeat from an overlap is not a new version. |
+| **ForEach** | An activity that repeats the activities inside it once for each item in a list. |
 
 ```mermaid
 flowchart LR
-    A["meta.pipeline_config<br/>which tables, which rules"] --> C["run_plan<br/>notebook"]
+    A["meta.pipeline_config<br/>which tables, which rules"] --> C["nb_s16_plan<br/>builds the run plan"]
     B["meta.cdc_watermark<br/>where each table stopped"] --> C
     C --> D["meta.run_plan<br/>today's list"]
     D --> E["foreach_table<br/>one copy per table"]
     E --> F["dbo.bronze_* tables"]
-    E --> G["run_finish<br/>notebook"]
+    E --> G["nb_s16_finish<br/>moves watermarks,<br/>writes the audit"]
     G --> B
     G --> H["governance.pipeline_run_audit"]
 ```
@@ -62,8 +81,8 @@ flowchart LR
 <summary><b>If you took Session 15: what changed</b></summary>
 
 - The change column is now `updated_at`, the name in the eComSphere contract. In Session 15 it was `last_modified`.
-- `overlap_minutes` moved from the watermark table to the config table. It's a setting you choose. The watermark table now holds only state that the pipeline changes.
-- The copy query is the same idea: `cdc_op`, `record_hash`, and an upper bound. It now takes the table name and the lower bound from the work list.
+- `overlap_minutes` moved from the watermark table to the control table. It's a setting you choose. The watermark table now holds only state that the pipeline changes.
+- The copy query is the same idea: `cdc_op`, `record_hash`, and an upper bound. It now takes the table name and the lower bound from the run plan.
 - The watermark moves in the finish notebook, after all tables are copied. Each Bronze row carries the upper bound its copy used, and the notebook reads it back.
 
 </details>
@@ -75,7 +94,7 @@ flowchart LR
 | Fabric workspace | A workspace on an active Trial or paid capacity | Your own workspace, or the class workspace |
 | MySQL server | The full host name, such as `<server-name>.mysql.database.azure.com` | The database owner |
 | Copy login | `fabric_reader_s13` and its password, with `SELECT` on every table in `ecomsphere` | The database owner. Step 1 creates it on a new server and widens the grant on an existing one. |
-| MySQL connection in Fabric | An **Azure Database for MySQL** connection that uses the copy login | Step 6 selects it, or creates it if you don't have one |
+| MySQL connection in Fabric | An **Azure Database for MySQL** connection that uses the copy login | Step 7 selects it, or creates it if you don't have one |
 
 | Role | What they do today |
 |---|---|
@@ -90,14 +109,15 @@ Every Fabric item today is new. Nothing from an earlier session is needed.
 
 ### Step 1 — Seed the 12 source tables
 
-**Who:** the database owner, once for the whole class.
-
-**Starting state:** an empty `ecomsphere` database, or one with an old `orders` table. The script replaces all 12 tables.
-
-Every table has an `updated_at` column that MySQL sets on each change, and an `is_deleted` flag that starts as false.
+**Who:** the database owner, once for the whole class. Learners go to [Step 2](#step-2--create-the-lakehouse-and-the-control-tables).  
+**Starting state:** an empty `ecomsphere` database, or one with an old `orders` table. The script replaces all 12 tables.  
+**Why:** the pipeline needs 12 source tables to load. Each has `updated_at`, which MySQL sets on every change, and `is_deleted`, a flag that starts as false.
 
 1. Sign in to the server as the admin user.
-2. Run this script. It creates the 12 tables and fills them with 79 rows.
+2. Open the script below and run it. It creates the 12 tables and fills them with 79 rows.
+
+<details>
+<summary><b>Seed script: 12 tables, 79 rows</b></summary>
 
 ```sql
 CREATE DATABASE IF NOT EXISTS ecomsphere;
@@ -330,7 +350,9 @@ UNION ALL SELECT 'payment', COUNT(*) FROM payment
 UNION ALL SELECT 'shipment', COUNT(*) FROM shipment;
 ```
 
-**Expected:** the last query returns 12 rows. The `source_rows` values are:
+</details>
+
+**Expected:** the last query in the script returns 12 rows. The `source_rows` values are:
 
 | `source_table` | `source_rows` |
 |---|---:|
@@ -347,7 +369,8 @@ UNION ALL SELECT 'shipment', COUNT(*) FROM shipment;
 | `payment` | 10 |
 | `shipment` | 8 |
 
-3. Run this script. It creates the copy login if it doesn't exist and lets it read every table in `ecomsphere`:
+3. Run this script. It creates the copy login if it doesn't exist and lets it read every table in `ecomsphere`.  
+   *The login can only read, so Fabric can never change the source. It keeps the name from Session 13, so an existing server needs no new login.*
 
 ```sql
 CREATE USER IF NOT EXISTS 'fabric_reader_s13'@'%' IDENTIFIED BY RANDOM PASSWORD REQUIRE SSL;
@@ -366,15 +389,19 @@ SHOW GRANTS FOR 'fabric_reader_s13'@'%';
 
 ### Step 2 — Create the Lakehouse and the control tables
 
-**Who:** you.
+**Who:** you.  
+**Starting state:** an empty workspace for today. The control tables don't exist yet.  
+**Why:** every notebook and pipeline today works from this Lakehouse. The control table says what to load. The watermark table says how far each table has got. It starts empty, because the pipeline adds a row the first time a table is switched on.
 
-**Starting state:** an empty workspace for today. The control tables don't exist yet.
+1. In your workspace, select **+ New item → Lakehouse**. Name it `lh_ecomsphere_s16`. Leave **Lakehouse schemas** selected. Select **Create**.  
+   *Schemas let you group tables as `meta`, `dbo`, and `governance`.*
 
-You create two tables. `meta.pipeline_config` is the list you edit. `meta.cdc_watermark` is state that the pipeline keeps. It starts empty because the pipeline adds a row the first time a table is switched on.
+> [!NOTE]
+> A real project keeps one Lakehouse for everything. This session starts a new one, so you need nothing from an earlier session.
 
-1. In your workspace, select **+ New item → Lakehouse**. Name it `lh_ecomsphere_s16`. Leave **Lakehouse schemas** selected. Select **Create**.
-2. In the Lakehouse ribbon, select **Open notebook → New notebook**. Rename the notebook `nb_s16_setup`.
-3. Paste the code below into the first cell and run it.
+2. In the Lakehouse ribbon, select **Open notebook → New notebook**. Rename the notebook `nb_s16_setup`.  
+   *This notebook creates the control tables. You use it again to switch tables on and to start over.*
+3. Paste the code below into the first cell and run it. It creates the `meta` schema and an empty control table, `meta.pipeline_config`.
 
 ```python
 spark.conf.set("spark.sql.session.timeZone", "UTC")
@@ -391,7 +418,11 @@ CREATE TABLE meta.pipeline_config (
     is_active       INT
 ) USING DELTA
 """)
+```
 
+4. Add a second cell. Paste the code below and run it. It fills the control table with one row per source table. Four tables start switched on.
+
+```python
 spark.sql("""
 INSERT INTO meta.pipeline_config VALUES
     ('ecomsphere.brand',            'bronze_brand',            'brand_id,brand_name,updated_at,is_deleted',                                              0, 0),
@@ -407,7 +438,11 @@ INSERT INTO meta.pipeline_config VALUES
     ('ecomsphere.payment',          'bronze_payment',          'payment_id,order_id,payment_method,amount,payment_status,updated_at,is_deleted',         5, 1),
     ('ecomsphere.shipment',         'bronze_shipment',         'shipment_id,order_id,warehouse_id,shipment_status,updated_at,is_deleted',                5, 0)
 """)
+```
 
+5. Add a third cell. Paste the code below and run it. It creates the empty watermark table, then lists the control table so you can check it.
+
+```python
 spark.sql("DROP TABLE IF EXISTS meta.cdc_watermark")
 spark.sql("""
 CREATE TABLE meta.cdc_watermark (
@@ -441,17 +476,15 @@ ORDER BY source_table
 | `overlap_minutes` | How many minutes each run reads again | The plan notebook. Tables that record events (`orders`, `order_item`, `payment`, `shipment`) get 5 minutes, because a late commit can happen. Reference tables get 0. |
 | `is_active` | 1 loads the table. 0 skips it. | The plan notebook |
 
-Cell 1 drops and creates both tables, so you can run it again to start over.
+Cells 1 to 3 drop and create both tables, so running them again starts over.
 
 </details>
 
 ### Step 3 — Create the plan notebook
 
-**Who:** you.
-
-**Starting state:** `meta.pipeline_config` has 12 rows. `meta.cdc_watermark` is empty.
-
-The plan notebook turns the two control tables into today's work list. The pipeline can read a list but can't join two tables, so a notebook does the join.
+**Who:** you.  
+**Starting state:** `meta.pipeline_config` has 12 rows. `meta.cdc_watermark` is empty.  
+**Why:** the pipeline can read a table but can't join two. This notebook joins the control table and the watermark table into one run plan for the pipeline to read.
 
 1. In the `lh_ecomsphere_s16` ribbon, select **Open notebook → New notebook**. Name it `nb_s16_plan`.
 2. Paste this into the first cell:
@@ -460,8 +493,9 @@ The plan notebook turns the two control tables into today's work list. The pipel
 run_id = "manual"
 ```
 
-3. On that cell's toolbar, select **...** (More commands) → **Toggle parameter cell**. The cell is now marked **Parameters**. When the pipeline runs this notebook, it replaces `run_id`.
-4. Add a second cell and paste this code:
+3. On that cell's toolbar, select **...** (More commands) → **Toggle parameter cell**. The cell is now marked **Parameters**.  
+   *The pipeline replaces `run_id` with its own run ID. That ties the run plan to one run.*
+4. Add a second cell. Paste this code. It adds a watermark row for any new active table, then builds the run plan with the start of each table's window.
 
 ```python
 spark.conf.set("spark.sql.session.timeZone", "UTC")
@@ -501,24 +535,25 @@ ORDER BY source_table
 **Expected:** 4 rows: `ecomsphere.customer`, `ecomsphere.orders`, `ecomsphere.payment`, and `ecomsphere.product`. `run_id` is `manual` and `lower_bound` is `1900-01-01 00:00:00` on every row.
 
 > [!NOTE]
-> Running the notebook by hand is safe. It only rebuilds the list. Keep this run: you pick the table `meta.run_plan` in a Lookup later.
+> Running the notebook by hand is safe. It only rebuilds the run plan. Keep this run: Step 5 picks the table `meta.run_plan` in a Lookup.
 
 <details>
 <summary><b>What the plan notebook does</b></summary>
 
 - The first statement adds a watermark row, dated `1900-01-01`, for every active table that has none. This is how a table that you switch on gets its first watermark.
-- The second statement builds `meta.run_plan`. It joins each active config row to its watermark row. `lower_bound` is the watermark minus the table's overlap. With overlap 0, the run reads rows after the watermark. With overlap 5, it starts 5 minutes earlier. It never goes earlier than `1900-01-01 00:00:00`, so a table's first load isn't pushed back before the starting date.
-- `CREATE OR REPLACE` rebuilds the table on every run, so it always holds only the current run's list.
+- The second statement builds `meta.run_plan`. It joins each active control row to its watermark row. `lower_bound` is the watermark minus the table's overlap. With overlap 0, the run reads rows after the watermark. With overlap 5, it starts 5 minutes earlier. It never goes earlier than `1900-01-01 00:00:00`, so a table's first load isn't pushed back before the starting date.
+- `CREATE OR REPLACE` rebuilds the table on every run, so it always holds only the current run's plan.
 
 </details>
 
 ### Step 4 — Create the finish notebook
 
-**Who:** you.
+**Who:** you.  
+**Starting state:** `nb_s16_plan` exists. No pipeline exists yet.  
+**Why:** the watermarks must move forward only after every table is copied. This notebook does that last job.
 
-**Starting state:** `nb_s16_plan` exists. No pipeline exists yet.
-
-The finish notebook runs after every table is copied. It moves each table's watermark forward.
+> [!WARNING]
+> Never run this notebook by hand. The Bronze tables don't exist yet. The pipeline runs it.
 
 1. In the `lh_ecomsphere_s16` ribbon, select **Open notebook → New notebook**. Name it `nb_s16_finish`.
 2. Paste this into the first cell:
@@ -527,8 +562,9 @@ The finish notebook runs after every table is copied. It moves each table's wate
 run_id = "manual"
 ```
 
-3. On that cell's toolbar, select **...** (More commands) → **Toggle parameter cell**.
-4. Add a second cell and paste this code:
+3. On that cell's toolbar, select **...** (More commands) → **Toggle parameter cell**.  
+   *The pipeline passes its run ID into this cell.*
+4. Add a second cell. Paste this code. For each table in the run plan, it finds the newest `cdc_window_end` and saves it as that table's watermark.
 
 ```python
 spark.conf.set("spark.sql.session.timeZone", "UTC")
@@ -564,9 +600,6 @@ ORDER BY source_object
 """))
 ```
 
-> [!WARNING]
-> Don't run this notebook by hand. The Bronze tables don't exist yet. The pipeline runs it at the end of every run.
-
 <details>
 <summary><b>Where the new watermark comes from</b></summary>
 
@@ -576,17 +609,15 @@ The pipeline can't pass a value out of a ForEach loop, so the rows carry it inst
 
 </details>
 
-### Step 5 — Create the pipeline and read the plan
+### Step 5 — Create the pipeline and read the run plan
 
-**Who:** you.
-
-**Starting state:** both notebooks exist, and `meta.run_plan` holds 4 rows.
-
-The pipeline `pl_s16_ingest_mysql` has four steps. You build them in order over the next three steps.
+**Who:** you.  
+**Starting state:** both notebooks exist, and `meta.run_plan` holds 4 rows.  
+**Why:** the pipeline is the one thing that runs the whole load. Its first two activities build the run plan and read it. You build the rest over the next five steps.
 
 ```mermaid
 flowchart LR
-    A["run_plan<br/>Build today's list"] --> B["lkp_plan<br/>Read the list"]
+    A["run_plan<br/>Build the run plan"] --> B["lkp_plan<br/>Read the run plan"]
     B --> C["foreach_table<br/>For each table:<br/>lkp_upper_bound, then copy_table"]
     C -->|On success| D["run_finish<br/>Move the watermarks"]
 ```
@@ -594,65 +625,83 @@ flowchart LR
 1. In your workspace, select **+ New item**, search for **Pipeline**, and create `pl_s16_ingest_mysql`.
 2. From **Activities**, add a **Notebook** activity. On **General**, name it `run_plan`.
 3. On **Settings**, select the notebook `nb_s16_plan`.
-4. Under **Base parameters**, add one parameter of type **String**:
+
+> [!WARNING]
+> The parameter name must match the variable in the notebook's parameter cell exactly.
+
+4. Under **Base parameters**, add one parameter of type **String**. It passes the run's ID into the notebook, so the run plan carries it:
 
    | Name | Value |
    |---|---|
    | `run_id` | `@pipeline().RunId` |
 
-> [!WARNING]
-> The name must match the variable in the notebook's parameter cell exactly.
-
 5. Add a **Lookup** activity. On **General**, name it `lkp_plan`.
-6. Drag the **On success** handle from `run_plan` onto `lkp_plan`.
+6. Drag the **On success** handle from `run_plan` onto `lkp_plan`.  
+   *The Lookup must wait until the run plan is built.*
 7. On **Settings**, select the connection for `lh_ecomsphere_s16`. Choose **Tables** and the table `meta.run_plan`.
-8. Clear **First row only**. The Lookup now returns every row of the list.
+8. Clear **First row only**.  
+   *With it selected, the Lookup returns one row. You need every row of the run plan.*
 
 > [!TIP]
 > If `meta.run_plan` isn't in the table list, select **Refresh**. The table exists after Step 3.
 
-### Step 6 — Copy every table in the list
+### Step 6 — Loop over the run plan
 
-**Who:** you.
-
-**Starting state:** the canvas has `run_plan` and `lkp_plan`, connected.
-
-A **ForEach** activity repeats the same two activities for each row of the list. Inside it, `@item()` is the current row, so `@item().source_table` is the table for this pass.
+**Who:** you.  
+**Starting state:** the canvas has `run_plan` and `lkp_plan`, connected.  
+**Why:** a **ForEach** activity repeats the same activities for each row of the run plan. Inside it, `@item()` is the current row, so `@item().source_table` is the table for this pass.
 
 1. Add a **ForEach** activity. On **General**, name it `foreach_table`.
 2. Drag the **On success** handle from `lkp_plan` onto `foreach_table`.
-3. On **Settings**, make sure **Sequential** is cleared.
-4. Set **Batch count** to `4`. Up to four tables are copied at the same time.
-5. In **Items**, select **Add dynamic content** and enter:
+3. On **Settings**, make sure **Sequential** is cleared.  
+   *Sequential copies one table at a time. 12 tables would take 12 times as long as one.*
+4. Set **Batch count** to `4`.  
+   *Four tables at once is faster, and doesn't open 12 connections to a small MySQL server.*
+5. In **Items**, select **Add dynamic content** and enter this. It is the run plan that the Lookup read:
 
 ```text
 @activity('lkp_plan').output.value
 ```
 
-6. In the ForEach box, select the pencil icon. The inner canvas opens. Everything you add next goes inside the loop.
+6. In the ForEach box, select the pencil icon.  
+   *The inner canvas opens. Everything you add in the next two steps goes inside the loop.*
 
-#### 6a — The upper bound for this table
+### Step 7 — Get the end of the window
 
-7. Add a **Lookup** activity. On **General**, name it `lkp_upper_bound`.
-8. On **Settings**, open the **Connection** list. Select your **Azure Database for MySQL** connection to the `ecomsphere` database.
+**Who:** you.  
+**Starting state:** you are inside the `foreach_table` loop. The inner canvas is empty.  
+**Why:** before a table is copied, this Lookup fixes where its window ends: the newest `updated_at` right now. The copy and the saved watermark then agree on where the load stopped.
+
+1. Add a **Lookup** activity. On **General**, name it `lkp_upper_bound`.
+2. On **Settings**, open the **Connection** list. Select your **Azure Database for MySQL** connection to the `ecomsphere` database.
    1. If you don't have one, select **More**, search for **Azure Database for MySQL**, and select it.
    2. Enter the full server host name from the database owner and the database name `ecomsphere`.
    3. Choose **Basic** authentication. Enter `fabric_reader_s13` and its password.
    4. Don't select a data gateway. Select **Connect**.
-9. Under **Use query**, select **Query**. Select **Add dynamic content** and enter:
+3. Under **Use query**, select **Query**. Select **Add dynamic content** and enter this. `@{item().source_table}` makes one query work for every table:
 
 ```text
 SELECT DATE_FORMAT(MAX(updated_at), '%Y-%m-%d %H:%i:%s') AS new_watermark
 FROM @{item().source_table}
 ```
 
-10. Keep **First row only** selected.
+4. Keep **First row only** selected.  
+   *You need one value: the newest `updated_at`.*
 
-#### 6b — Copy the table
+**Expected:** the inner canvas shows one activity, `lkp_upper_bound`.
 
-11. Add a **Copy activity**. On **General**, name it `copy_table`.
-12. Drag the **On success** handle from `lkp_upper_bound` onto `copy_table`.
-13. **Source:** select the same MySQL connection. Under **Use query**, select **Query**. Select **Add dynamic content** and paste:
+### Step 8 — Copy the table
+
+**Who:** you.  
+**Starting state:** you are inside the loop. The canvas has `lkp_upper_bound`.  
+**Why:** this is the copy itself. One Copy activity reads each table from MySQL, for its window only.
+
+1. Add a **Copy activity**. On **General**, name it `copy_table`.
+2. Drag the **On success** handle from `lkp_upper_bound` onto `copy_table`.  
+   *The copy needs the end of the window first.*
+3. On **Source**, select the same MySQL connection.
+4. Under **Use query**, select **Query**.
+5. Select **Add dynamic content** and paste this query. It reads one table's rows for its window, and adds `cdc_op` (the kind of change) and `record_hash`:
 
 ```text
 SELECT t.*,
@@ -666,7 +715,7 @@ WHERE t.updated_at > '@{item().lower_bound}'
 <details>
 <summary><b>What changes from table to table in this query</b></summary>
 
-Three parts come from the list, so the same query works for every table:
+Three parts come from the run plan, so the same query works for every table:
 
 - `@{item().source_table}` is the table to read.
 - `@{item().hash_columns}` is the column list inside `CONCAT_WS`. `CONCAT_WS('|', ...)` joins the column values with `|` between them. `SHA2(..., 256)` turns that text into a 64-character fingerprint. If any value changes, the fingerprint changes.
@@ -676,45 +725,54 @@ The upper bound comes from `lkp_upper_bound`: the newest `updated_at` in this ta
 
 </details>
 
-14. Under **Advanced → Additional columns**, add the four columns in the table below. For each column:
-    1. Select **+ New** and type the name.
-    2. Set the **Value** list to **Custom**.
-    3. Select the box to its right and choose **Add dynamic content**.
-    4. Enter the expression.
+### Step 9 — Add the run columns and set the destination
 
-    | Name | Expression | What it records |
-    |---|---|---|
-    | `_ingest_ts` | `@utcNow()` | When Fabric wrote the row |
-    | `pipeline_run_id` | `@pipeline().RunId` | Which pipeline run loaded the row |
-    | `cdc_extracted_at` | `@pipeline().TriggerTime` | When this run started |
-    | `cdc_window_end` | `@activity('lkp_upper_bound').output.firstRow.new_watermark` | The upper bound this copy used. The finish notebook reads it. |
+**Who:** you.  
+**Starting state:** you are inside the loop. `copy_table` has its source query.  
+**Why:** the four run columns tag each Bronze row with the run that loaded it. The audit and the finish notebook both read them. The destination sends each table to its own Bronze table.
 
 > [!WARNING]
 > Each expression must start with `@`. A space before the `@` turns it into plain text.
 
-15. **Destination:** select the Lakehouse `lh_ecomsphere_s16` and **Root folder → Tables**.
-16. For the table, select **Edit**. In the schema box, enter `dbo`. In the table box, select **Add dynamic content** and enter:
+1. Under **Advanced → Additional columns**, add the four columns in the table below. For each column:
+   1. Select **+ New** and type the name.
+   2. Set the **Value** list to **Custom**.
+   3. Select the box to its right and choose **Add dynamic content**.
+   4. Enter the expression.
+
+   | Name | Expression | What it records |
+   |---|---|---|
+   | `_ingest_ts` | `@utcNow()` | When Fabric wrote the row |
+   | `pipeline_run_id` | `@pipeline().RunId` | Which run loaded the row. The audit uses it to count this run's rows. |
+   | `cdc_extracted_at` | `@pipeline().TriggerTime` | When this run started |
+   | `cdc_window_end` | `@activity('lkp_upper_bound').output.firstRow.new_watermark` | The end of the window this copy used. The finish notebook uses it to set the watermark. |
+
+2. On **Destination**, select the Lakehouse `lh_ecomsphere_s16` and **Root folder → Tables**.
+3. For the table, select **Edit**.
+4. In the schema box, enter `dbo`.
+5. In the table box, select **Add dynamic content** and enter this. Each pass then writes to the Bronze table named in its run plan row:
 
 ```text
 @item().bronze_table
 ```
 
-17. Set **Table action** to **Append**.
-
 > [!IMPORTANT]
-> Use **Append**, not Overwrite. Bronze keeps every version it receives, including the repeats from the overlap windows.
+> Use **Append**, not Overwrite. Bronze keeps every version it receives, including the repeats from the overlap.
 
-18. Leave **Mapping** empty. The copy matches columns by name and creates each Bronze table the first time it loads.
-19. At the top of the canvas, select the pipeline name to return to the main canvas.
+6. Set **Table action** to **Append**.
+7. Leave **Mapping** empty.  
+   *The copy matches columns by name and creates each Bronze table the first time it loads.*
+8. At the top of the canvas, select the pipeline name to return to the main canvas.
 
-### Step 7 — Finish the pipeline
+### Step 10 — Finish the pipeline
 
-**Who:** you.
-
-**Starting state:** the main canvas shows `run_plan`, `lkp_plan`, and `foreach_table`, connected in that order.
+**Who:** you.  
+**Starting state:** the main canvas shows `run_plan`, `lkp_plan`, and `foreach_table`, connected in that order.  
+**Why:** the last activity moves the watermarks. It must run only after every table is copied.
 
 1. Add a **Notebook** activity. On **General**, name it `run_finish`.
-2. Drag the **On success** handle from `foreach_table` onto `run_finish`.
+2. Drag the **On success** handle from `foreach_table` onto `run_finish`.  
+   *On success means that one failed copy stops the run before any watermark moves.*
 3. On **Settings**, select the notebook `nb_s16_finish`.
 4. Under **Base parameters**, add one parameter of type **String**:
 
@@ -726,18 +784,18 @@ The upper bound comes from `lkp_upper_bound`: the newest `updated_at` in this ta
 
 **Expected:** the canvas shows four activities in a chain: `run_plan` → `lkp_plan` → `foreach_table` → `run_finish`.
 
-### Step 8 — Run 1: load four tables
+### Step 11 — Run 1: load four tables
 
-**Who:** you.
-
-**Starting state:** `meta.run_plan` lists 4 active tables. No Bronze table exists. `meta.cdc_watermark` has 4 rows, all `READY` at `1900-01-01`.
+**Who:** you.  
+**Starting state:** `meta.run_plan` lists 4 active tables. No Bronze table exists. `meta.cdc_watermark` has 4 rows, all `READY` at `1900-01-01`.  
+**Why:** a first run with four tables shows that the loop works before you add the other eight.
 
 1. Predict before you run: the four active tables hold 8, 5, 10, and 10 rows. How many rows will Bronze hold in total?
 2. Select **Run**.
 
 **Expected:** all four activities succeed.
 
-3. In the SQL analytics endpoint of `lh_ecomsphere_s16`, run:
+3. In the SQL analytics endpoint of `lh_ecomsphere_s16`, run this query. It counts the rows in each Bronze table:
 
 ```sql
 SELECT 'bronze_customer' AS bronze_table, COUNT(*) AS bronze_rows FROM dbo.bronze_customer
@@ -749,9 +807,9 @@ UNION ALL SELECT 'bronze_product', COUNT(*) FROM dbo.bronze_product;
 > [!TIP]
 > If a new table doesn't appear, select **Refresh** in the **Explorer** toolbar.
 
-**Expected:** `bronze_customer` 8, `bronze_orders` 10, `bronze_payment` 10, `bronze_product` 5. That is 33 rows.
+**Expected:** `bronze_customer` 8, `bronze_orders` 10, `bronze_payment` 10, `bronze_product` 5. That is 33 rows: each table loaded once, into its own Bronze table.
 
-4. Read the watermarks:
+4. In the SQL analytics endpoint, read the watermarks:
 
 ```sql
 SELECT source_object, last_successful_watermark_utc, status
@@ -759,7 +817,7 @@ FROM meta.cdc_watermark
 ORDER BY source_object;
 ```
 
-**Expected:** 4 rows, all `SUCCEEDED`:
+**Expected:** 4 rows, all `SUCCEEDED`. Each watermark is the newest `updated_at` in its table:
 
 | `source_object` | `last_successful_watermark_utc` |
 |---|---|
@@ -768,18 +826,20 @@ ORDER BY source_object;
 | `ecomsphere.payment` | 2026-12-09 09:09:00 |
 | `ecomsphere.product` | 2026-12-09 09:04:00 |
 
-The loop works. But which table loaded how many rows? The only answer so far is to open each copy in the monitor. You fix that next.
+The loop works. But to see how many rows each table loaded, you would have to open every copy in the monitor. The audit fixes that next.
 
-### Step 9 — Add the audit to the finish notebook
+### Step 12 — Add the audit to the finish notebook
 
-**Who:** you.
-
-**Starting state:** the pipeline ran once. `nb_s16_finish` has two cells. `governance.pipeline_run_audit` doesn't exist.
-
-The audit is a third cell in the finish notebook. The pipeline doesn't change.
+**Who:** you.  
+**Starting state:** the pipeline ran once. `nb_s16_finish` has two cells. `governance.pipeline_run_audit` doesn't exist.  
+**Why:** Run 1 succeeded, but nothing says how many rows each table loaded. A third cell in the finish notebook writes one audit row per table. The pipeline doesn't change.
 
 1. Open `nb_s16_finish`.
-2. Add a third cell below the second one. Paste this code. Don't run it:
+
+> [!WARNING]
+> Don't run this notebook by hand. The pipeline runs it, and it needs the run's own `run_id`.
+
+2. Add a third cell below the second one. Paste this code and don't run it. It creates the audit table if it is missing. Then, for each table in the run, it counts the rows loaded and the new versions, and appends one audit row:
 
 ```python
 from pyspark.sql import functions as F
@@ -829,9 +889,6 @@ audit.write.format("delta").mode("append").saveAsTable("governance.pipeline_run_
 
 3. Select **Save**. Leave the first two cells as they are.
 
-> [!WARNING]
-> Don't run this notebook by hand. The pipeline runs it, and it needs the run's own `run_id`.
-
 <details>
 <summary><b>What one audit row means</b></summary>
 
@@ -845,17 +902,29 @@ audit.write.format("delta").mode("append").saveAsTable("governance.pipeline_run_
 
 `rows_loaded` minus the repeats is `new_versions`. A table can load 5 rows and have 0 new versions. That means the overlap window only re-read rows that Bronze already had.
 
+The cell finds the new versions by comparing hashes. It takes this run's `record_hash` values and removes any that earlier runs already loaded. What is left is new.
+
 </details>
 
-### Step 10 — Change three rows and switch on the other eight tables
+### Step 13 — Change three rows and switch on the other eight tables
 
-#### 10a — Database owner: change three rows
+**Why:** Run 2 needs something to find, and eight tables to load. The database owner changes the source first. Then you switch the tables on.
 
-**Who:** the database owner, once, after everyone has finished Step 9.
+#### 13a — Database owner: change three rows
 
+**Who:** the database owner, once, after everyone has finished Step 12.  
 **Starting state:** MySQL holds the 79 rows from Step 1. Orders has 10 rows.
 
-1. Run:
+Each change is there to test one thing:
+
+| Change | What Run 2 should show |
+|---|---|
+| Order `1003` goes from 450.00 to 475.00 | Bronze keeps both versions of the order |
+| Order `1011` is new | A new row arrives |
+| Customer `203` moves to Gurugram | A change in a table with no overlap |
+| `payment` and `product` stay as they are | `payment`: the overlap re-reads rows that are not new. `product`: nothing to load. |
+
+1. Run this in MySQL:
 
 ```sql
 UPDATE ecomsphere.orders
@@ -877,11 +946,14 @@ ORDER BY order_id;
 
 **Expected in MySQL:** order `1003` is `475.00` at `2026-12-09 10:30:00`. Order `1011` is `310.00` at `2026-12-09 10:45:00`.
 
-#### 10b — You: switch on the other eight tables
+#### 13b — You: switch on the other eight tables
 
 **Starting state:** `meta.pipeline_config` has `is_active` = 1 for 4 tables and 0 for 8.
 
-1. Open `nb_s16_setup`. Add a new cell, paste the code below, and run **only this cell**:
+> [!CAUTION]
+> Don't run the first three cells of `nb_s16_setup` again. They recreate both control tables, so every watermark is lost.
+
+1. Open `nb_s16_setup`. Add a new cell, paste the code below, and run **only this cell**. It switches on every table in the control table:
 
 ```python
 spark.sql("UPDATE meta.pipeline_config SET is_active = 1")
@@ -895,16 +967,13 @@ GROUP BY is_active
 
 **Expected:** one row: `is_active` = 1, `tables` = 12.
 
-> [!CAUTION]
-> Don't run the first cell of `nb_s16_setup` again. It recreates both control tables, so every watermark is lost.
-
 The pipeline hasn't changed. One `UPDATE` switched on eight tables.
 
-### Step 11 — Run 2: load all 12 tables
+### Step 14 — Run 2: load all 12 tables
 
-**Who:** you.
-
-**Starting state:** 12 active tables. Four have watermarks from Run 1, and eight have none. MySQL has the three changes from Step 10.
+**Who:** you.  
+**Starting state:** 12 active tables. Four have watermarks from Run 1, and eight have none. MySQL has the three changes from Step 13.  
+**Why:** this run shows what metadata-driven means. Eight new tables load with no pipeline change, and the audit shows what each table did.
 
 1. Predict before you run. `payment` didn't change in MySQL, but its overlap is 5 minutes. Will Run 2 load rows for it? Will any of them be new?
 2. Select **Run**.
@@ -977,7 +1046,7 @@ Every row says `SUCCEEDED` because the finish notebook runs only when every pass
 ### Start again
 
 1. **MySQL (database owner):** run the [seed script in Step 1](#step-1--seed-the-12-source-tables) again. It replaces all 12 tables.
-2. **Fabric:** open `nb_s16_setup` and run the **first cell**. Both control tables are recreated.
+2. **Fabric:** open `nb_s16_setup` and run the **first three cells**, one by one. Don't use **Run all**: it would also run the switch-on cell. Both control tables are recreated.
 3. In `nb_s16_setup`, add a new cell, paste this code, and run it. It removes everything the pipeline created:
 
 ```python
@@ -998,25 +1067,49 @@ spark.sql("DROP TABLE IF EXISTS governance.pipeline_run_audit")
 
 ## FAQ
 
-**How do I add a table?**  
+<details>
+<summary><b>How do I add a table?</b></summary>
+
 Give the copy login `SELECT` on it, then add one row to `meta.pipeline_config` with `is_active` = 1. The next run adds its watermark row, copies it from `1900-01-01`, and writes its audit row. The pipeline and the notebooks don't change. This works when the table has an `updated_at` column and an `is_deleted` column, because the copy query uses both.
 
-**Why does a notebook build the work list?**  
-A pipeline can read a table but can't join two. The watermark and the config are separate tables, so the plan notebook joins them and writes the result as `meta.run_plan`. The Lookup then reads a single flat list.
+</details>
 
-**Why does each Bronze row carry `cdc_window_end`?**  
+<details>
+<summary><b>Why does a notebook build the run plan?</b></summary>
+
+A pipeline can read a table but can't join two. The watermark and the control table are separate tables, so the plan notebook joins them and writes the result as `meta.run_plan`. The Lookup then reads a single flat list.
+
+</details>
+
+<details>
+<summary><b>Why does each Bronze row carry <code>cdc_window_end</code>?</b></summary>
+
 The upper bound is found inside the ForEach, and a pipeline can't hand a value out of a loop. Writing it onto each row lets the finish notebook read it back. A table with no rows in the run keeps its old watermark.
 
-**Why is Batch count 4?**  
+</details>
+
+<details>
+<summary><b>Why is Batch count 4?</b></summary>
+
 Each pass opens its own connection to MySQL. Four at a time finishes sooner than one at a time and doesn't flood a small database. Raise it only if the source can take the load.
 
-**How many tables can the list hold?**  
+</details>
+
+<details>
+<summary><b>How many tables can the run plan hold?</b></summary>
+
 A Lookup returns at most 5,000 rows and 4 MB. A list of 12 is far below that.
 
-**What if two tables need different columns or different rules?**  
+</details>
+
+<details>
+<summary><b>What if two tables need different columns or different rules?</b></summary>
+
 The columns already differ: they are in `hash_columns`. A different rule needs a new column in `meta.pipeline_config`, such as a different load type. Then you change the plan notebook and the copy query once, for every table.
 
-**Exam note.** DP-700 asks you to design orchestration patterns with notebooks and pipelines, including parameters and dynamic expressions. Today a notebook produced a list, a Lookup read it, a ForEach looped over it, and `@item()`, `@pipeline().RunId`, and `@activity()` filled in the table name, the query, and the lineage columns.
+</details>
+
+**Exam note.** DP-700 asks you to design orchestration patterns with notebooks and pipelines, including parameters and dynamic expressions. Today a notebook produced a run plan, a Lookup read it, a ForEach looped over it, and `@item()`, `@pipeline().RunId`, and `@activity()` filled in the table name, the query, and the run columns.
 
 ## References
 
