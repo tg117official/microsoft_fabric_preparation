@@ -2,72 +2,28 @@
 
 **60 minutes · Lakehouse · Notebook · Delta · Dataflow Gen2**
 
-## Today at a glance
-
-**The problem**
-
-- In the PySpark shell, the rules live in cells and the rejected rows disappear.
-- A real run needs rules it can read, rejected rows it keeps, a gate that stops a bad run, and a safe rerun. A row that fails today can pass tomorrow, when the data it was missing arrives.
-
-**Three approaches, one after the other**
-
-| Approach | What it does | What you see |
-|---|---|---|
-| **1. One cell for each rule.** Step 2. | Runs the lab's rules on the real tables and prints the rejects. | Rule 26 rejects 2 items, Rule 32 rejects 1. Nothing is saved. |
-| **2. Rules in a table, saved rejects, a gate, a safe write.** Steps 3–5. | Rules in a table, one function, saved rejects, `MERGE`, and a watermark. | Run 1: 12 lines, 6 quarantine rows for 5 items, and a gate that stops a run at 10%. Run 2 reads 2 rows. A rerun reads 0. |
-| **3. Replay.** Steps 6–7. | Checks the quarantine rows again against today's reference data. | A late variant arrives. Silver has 14 lines, and the layers reconcile: 19 = 1 + 4 + 14. |
-
-| Time | What you do | Section |
-|---|---|---|
-| 0–3 min | Read the plan | This page |
-| 3–10 min | Create the Lakehouse, the notebook, and the Bronze tables | [Step 1](#step-1--create-the-lakehouse-and-the-bronze-tables) |
-| 10–13 min | Approach 1: one cell for each rule | [Step 2](#step-2--run-the-rules-one-cell-at-a-time) |
-| 13–20 min | Approach 2: put the rules in a table | [Step 3](#step-3--put-the-rules-in-a-table) |
-| 20–32 min | Approach 2: run 1, with a gate | [Step 4](#step-4--run-1-build-check-and-write) |
-| 32–39 min | Approach 2: run 2 and a rerun | [Step 5](#step-5--run-2-and-a-rerun) |
-| 39–46 min | Approach 3: late data and replay | [Step 6](#step-6--late-data-and-replay) |
-| 46–51 min | Match every layer | [Step 7](#step-7--reconcile-the-layers) |
-| 51–60 min | The same job in Dataflow Gen2 | [Step 8](#step-8--the-same-job-in-dataflow-gen2) |
-
 ## What you will build
 
-| Object | What it is | Why it exists |
-|---|---|---|
-| `lh_ecomsphere_s20`, `nb_s20_silver_order_line` | Lakehouse, notebook | Hold the tables and the code |
-| Five `dbo.bronze_*` tables | Input | Several versions of some rows |
-| `meta.dq_rule` | The rules | One row each |
-| `quarantine.order_item` | The **quarantine** | Rejected rows, with the rule and the reason |
-| `dbo.silver_data_quality_audit` | The **audit** | One row for each rule in each run |
-| `dbo.silver_order_line` | Silver | One row for each `order_item_id` |
-| `meta.silver_watermark` | The watermark | The newest Bronze row that a run has read |
+Build a Silver table with **one row per order item**. Keep the latest version, enrich it with payment and shipment status, and save any rejected item with its rule and reason. Then replay a rejected item after its missing product variant arrives.
 
-| Term | What it means |
+**You need** a Fabric workspace on an active Trial or paid capacity. The notebook creates the sample Bronze data.
+
+| Step | What you will see |
 |---|---|
-| **Gate** | A check before the write. If too many items failed, the run stops and writes nothing. |
-| **Replay** | Checking the quarantined rows again, after the data they were missing has arrived. |
-
-The lab's rules keep their numbers (Rule 26, Rule 32). This lesson doesn't explain them again.
-
-## What you need
-
-| Item | Value in this lesson | Where you get it |
-|---|---|---|
-| Fabric workspace | A workspace on an active Trial or paid capacity | Your own workspace, or the class workspace |
-
-Nothing else: the notebook writes its own Bronze data.
-
----
+| [1. Set up Bronze](#step-1--create-the-lakehouse-and-the-bronze-tables) | 21 Bronze rows for 18 order items |
+| [2. Check two rules directly](#step-2--run-the-rules-one-cell-at-a-time) | Which items fail the order and quantity checks |
+| [3. Save the rules](#step-3--put-the-rules-in-a-table) | Six rules in a Delta table |
+| [4. Build Silver and quarantine](#step-4--run-1-build-check-and-write) | The gate stops at 10%. At 35%, 12 items reach Silver and 5 go to quarantine. |
+| [5. Load incrementally](#step-5--run-2-and-a-rerun) | Two Bronze rows arrive. One new item reaches Silver. |
+| [6. Replay an item](#step-6--late-data-and-replay) | Item 18 moves from quarantine to Silver after variant 99 arrives. |
+| [7. Reconcile the layers](#step-7--reconcile-the-layers) | All 19 latest Bronze items are accounted for. |
+| [8. Try the two checks in Dataflow Gen2](#step-8--repeat-two-checks-in-dataflow-gen2) | See what exact deduplication and quantity filtering do. |
 
 ## Exercise
 
 ### Step 1 — Create the Lakehouse and the Bronze tables
 
-**Why:** the rules need rows to check. A seed cell writes five Bronze tables with the lab's problems: repeated versions, a soft delete, a second payment, and five bad items.
-
 #### 1a — Create the Lakehouse and the notebook
-
-**Who:** you.  
-**Starting state:** an empty workspace for today.
 
 1. In your workspace, select **+ New item**, then search for and select **Lakehouse**.
 2. Set the fields below.
@@ -83,9 +39,7 @@ Nothing else: the notebook writes its own Bronze data.
 
 #### 1b — Write the Bronze tables
 
-**Starting state:** an empty notebook. The Lakehouse has no tables.
-
-Each code block below is one notebook cell. Add a new cell for each block, in order, and run it.
+**Run once** in the new notebook. Use one cell per code block and run the cells in order. The **Seed** cell recreates this lab’s tables. Use it again only when you want to reset the lab.
 
 1. In the first cell, run the code below. It holds two values you change by hand: the run's name, and the share of items that may fail.
 
@@ -163,7 +117,17 @@ seed("dbo.bronze_order_item", ["order_item_id", "order_id", "variant_id", "quant
      load1, gone=[(9, 1008, 5, 1, 70.00, "11:05")])
 ```
 
-5. Add a cell and run the code below. It prints the rows and the distinct keys of two Bronze tables.
+5. Read five rows from the saved Bronze item table, then check the row and key counts.
+
+```python
+display(spark.sql("""
+    SELECT * FROM dbo.bronze_order_item
+    ORDER BY order_item_id, updated_at
+    LIMIT 5
+"""))
+```
+
+Look for both versions of item `2` in the sample.
 
 ```python
 # Profile: rows against distinct keys
@@ -172,7 +136,7 @@ for table, key in [("bronze_order_item", "order_item_id"), ("bronze_orders", "or
     print(f"{table}: {df.count()} rows, {df.select(key).distinct().count()} distinct {key}")
 ```
 
-**Expected:** more rows than keys, because Bronze keeps every version.
+**Expected:** 21 Bronze item rows for 18 distinct item IDs. Bronze keeps repeated and older versions so you can trace what arrived.
 
 ```text
 bronze_order_item: 21 rows, 18 distinct order_item_id
@@ -184,11 +148,7 @@ bronze_orders: 13 rows, 12 distinct order_id
 
 ### Step 2 — Run the rules one cell at a time
 
-**Who:** you.  
-**Starting state:** `dbo.bronze_order_item` holds 21 rows. `dbo.bronze_orders` holds 12 order IDs. The `quarantine` schema has no tables.  
-**Why:** this is how the lab ran a rule. See what is missing.
-
-1. Add a cell and run the code below. It runs Rule 26 (an item's order must exist) and Rule 32 (a quantity must be above zero). Each splits the items into `valid_df` and `invalid_df`. A missing value is a failure.
+Run the two checks on Bronze. **Rule 26** checks that the order exists. **Rule 32** checks that the quantity is greater than zero. A missing value fails the check.
 
 ```python
 # Lab rules: Rule 26 and Rule 32, as in the lab
@@ -206,17 +166,16 @@ invalid_df.select("order_item_id", "quantity").show()
 print("tables in quarantine:", spark.sql("SHOW TABLES IN quarantine").count())
 ```
 
-**Expected:** Rule 26: `valid: 19 | invalid: 2`, items 14 and 15. Rule 32: `valid: 20 | invalid: 1`, item 16. `tables in quarantine: 0`.
+| Rule | Valid rows | Rejected items |
+|---|---:|---|
+| 26 · Order exists | 19 | `14` has no order ID. `15` refers to order `1099`, which is missing. |
+| 32 · Quantity is positive | 20 | `16` has quantity `0`. |
 
-The rejects were only printed. The rules are in the code, nothing counts the failures, and the next run starts from nothing.
+The cell displays the rejects. The quarantine table count is still **0**.
 
 ### Step 3 — Put the rules in a table
 
-**Who:** you.  
-**Starting state:** Bronze holds 21 item rows for 18 items. `meta.dq_rule` doesn't exist.  
-**Why:** when the rules are rows in a table, one function applies all of them, a new rule is a new row, and the audit can count each rule.
-
-1. Add a cell and run the code below. It writes the rule table. `param` is the value to compare with, or the name of a reference list. A missing value is a failure, as in the lab.
+1. Save the six rules to `meta.dq_rule`. Each row defines one check. `param` holds the limit or the reference list the check uses.
 
 ```python
 # Rules: one row for each rule, held in a table
@@ -264,18 +223,13 @@ items = latest_version(spark.table("dbo.bronze_order_item"), "order_item_id")
 print("latest rows:", items.count(), "| soft deleted:", items.filter("is_deleted").count())
 ```
 
-**Expected:** `latest rows: 18 | soft deleted: 1`. The 3 older versions are not failures. They stay in Bronze as history.
+**Expected:** `latest rows: 18 | soft deleted: 1`. The three extra Bronze rows are older versions or exact repeats. They remain in Bronze.
 
 ### Step 4 — Run 1: build, check, and write
 
-**Why:** this step runs the rules on the real items, keeps what fails, and stops the run if too much fails. It writes Silver in a way that is safe to repeat.
+#### 4a — Build the candidate items
 
-#### 4a — You: build the lines
-
-**Who:** you.  
-**Starting state:** `meta.dq_rule` holds 6 rules, and the helpers exist. Silver, quarantine, the audit, and the watermark don't exist.
-
-1. Add a cell and run the code below. It creates the four result tables. The **watermark** is the time of the newest Bronze row that a run has read. It starts at 1900, so the first run reads everything.
+1. Create the four tables used by the load. The **watermark** records the latest Bronze ingestion timestamp processed by a successful run. It starts at `1900-01-01`, so the first run reads every Bronze item row.
 
 ```python
 # Tables: create Silver, quarantine, the audit, and the watermark
@@ -336,9 +290,7 @@ print(f"read {batch.count()} new Bronze rows | latest versions {items.count()} |
 
 **Expected:** `read 21 new Bronze rows | latest versions 18 | soft deleted 1`.
 
-#### 4b — You: check the rules and run the gate
-
-**Starting state:** `candidates` holds 17 items. Nothing is written yet.
+#### 4b — Check the rules and apply the gate
 
 1. Add a cell and run the code below. It defines `check_items`, which applies every active rule and returns the failures, one audit row for each rule, and the count checked. Each failure keeps the whole Bronze row as JSON in `raw_row`.
 
@@ -358,9 +310,8 @@ def check_items(items, orders, variants, run_id):
     return reduce(lambda a, b: a.unionByName(b), parts), audit, checked
 ```
 
-2. In the **Parameters** cell, change `max_reject_pct` to `10`. Run the cell.  
-   *Ten percent is stricter than this data can meet, so you can see the gate stop a run.*
-3. Add a cell and run the code below. It runs the check, works out the share of items that failed a rule, and raises an error if the share is above `max_reject_pct`.
+2. Set `max_reject_pct = 10` in **Parameters** and run that cell.
+3. Run **Check**. The **gate** compares the percentage of rejected items with your limit before any result rows are written.
 
 ```python
 # Check: apply the rules, then run the gate
@@ -372,16 +323,14 @@ if pct > max_reject_pct:
     raise RuntimeError(f"Gate: {pct}% of the items failed a rule, more than the {max_reject_pct}% allowed. Nothing was written.")
 ```
 
-**Expected:** `checked 17 | rejected 5 (29.4%) | rule failures 6`, then the error `Gate: 29.4% of the items failed ...`. Item 14 breaks two rules, so 5 items have 6 rule failures. Nothing was written, so the run is safe to repeat.
+**Expected stop:** `checked 17 | rejected 5 (29.4%) | rule failures 6`, followed by the gate error. Item `14` fails two rules. Silver, quarantine, and audit still have zero result rows. The watermark stays at `1900-01-01`.
 
 4. In the **Parameters** cell, change `max_reject_pct` back to `35`. Run the cell.
 5. Run the **Check** cell again.
 
 **Expected:** the same first line, and no error.
 
-#### 4c — You: write the results
-
-**Starting state:** `failures` holds 6 rule failures for 5 items. The gate passed.
+#### 4c — Write and inspect the results
 
 1. Add a cell and run the code below. It defines `write_rejects`. Quarantine uses `MERGE` on the item and the rule, so a rerun adds no rows. The audit replaces the rows of the same `run_id`.
 
@@ -427,7 +376,19 @@ merge_silver(build_lines(valid, payment, shipment, run_id), deleted)
     .withColumn("run_id", F.lit(run_id)).write.format("delta").mode("append").saveAsTable("meta.silver_watermark"))
 ```
 
-4. Add a cell and run the code below. It shows Silver, quarantine, this run's audit rows, and order 1004.
+4. Read five rows from the saved Silver table. Check the item IDs, amounts, and payment and shipment statuses.
+
+```python
+display(spark.sql("""
+    SELECT * FROM dbo.silver_order_line
+    ORDER BY order_item_id
+    LIMIT 5
+"""))
+```
+
+**Expected:** items `1` through `5`. Item `2` has a unit price of `130.00` and a line amount of `260.00`.
+
+5. Check the Silver row count, saved rejects, rule audit, and order `1004`.
 
 ```python
 # Result: Silver, quarantine, the audit, and one order with two payments and two shipments
@@ -446,13 +407,14 @@ spark.sql("SELECT order_item_id, line_amount, payment_status, shipment_status FR
 | Audit | 6 rows, out of 17 items checked. Failed: R10a 1, R10b 0, R26 2, R27 1, R32 1, R33 1 |
 | Order 1004 | Items 4 and 5, once each, with `CAPTURED` and `DELIVERED`. The failed payment and the first shipment made no extra lines. |
 
-Order 1004 has 2 items, 2 payments, and 2 shipments. Joined as they are, it would give 2 × 2 × 2 = 8 rows. `load_context` keeps one payment and one shipment for each order before the join.
+| Order `1004` | Items | Payments used | Shipments used | Joined rows |
+|---|---:|---:|---:|---:|
+| Join the source rows directly | 2 | 2 | 2 | 8 |
+| Reduce payment and shipment first | 2 | 1 | 1 | 2 |
+
+`load_context` picks one payment and one shipment per order before the join.
 
 ### Step 5 — Run 2 and a rerun
-
-**Who:** you.  
-**Starting state:** Silver holds 12 lines. Quarantine holds 6 rows. The watermark is `2026-12-09 12:00:00`. Bronze holds 21 item rows.  
-**Why:** a real run reads only what is new. Run 2 brings a new item and a late, older version of item 2, which must not replace the newer one.
 
 1. Add a cell and run the code below. It adds the second load to Bronze: order 1012, its item 19, and the older version of item 2.
 
@@ -466,12 +428,16 @@ print("bronze_order_item rows:", spark.table("dbo.bronze_order_item").count())
 
 **Expected:** `bronze_order_item rows: 23`.
 
-2. In the **Parameters** cell, change `run_id` to `"run_002"`. Run the cell.
-3. Run these cells, in order: **Build**, **Check**, **Write**.
+2. Follow the **Run 2** row below. After you inspect the saved results, use the **No-change rerun** row.
+
+   | Run | Set in **Parameters**, then run the cell | Run these cells in order |
+   |---|---|---|
+   | Run 2 | `run_id = "run_002"`, `max_reject_pct = 35` | **Build** → **Check** → **Write** |
+   | No-change rerun | `run_id = "run_003"`, `max_reject_pct = 35` | **Build** → **Check** → **Write** → **Runs** |
 
 **Expected:** **Build** prints `read 2 new Bronze rows | latest versions 2 | soft deleted 0`. **Check** prints `checked 2 | rejected 0 (0.0%) | rule failures 0`.
 
-4. Add a cell and run the code below. It shows Silver by the run that wrote each line, and items 2 and 19.
+3. Add and run the **Runs** cell to inspect items `2` and `19` in Silver.
 
 ```python
 # Runs: Silver by run, and items 2 and 19
@@ -479,20 +445,22 @@ spark.sql("SELECT pipeline_run_id, COUNT(*) AS lines FROM dbo.silver_order_line 
 spark.sql("SELECT order_item_id, unit_price, line_amount, pipeline_run_id FROM dbo.silver_order_line WHERE order_item_id IN (2, 19) ORDER BY 1").show()
 ```
 
-**Expected:** `run_001` 12 lines and `run_002` 1 line. Item 2 still has `unit_price` 130.00 and `line_amount` 260.00, written by `run_001`: the late 125.00 version didn't replace it. Item 19 has `line_amount` 80.00, written by `run_002`.
+| Item | What arrived | What you see in Silver |
+|---|---|---|
+| `2` | An older version with unit price `125.00` | The newer version from `run_001` keeps unit price `130.00` and line amount `260.00`. |
+| `19` | A new item | `run_002` adds a line amount of `80.00`. |
 
-5. In the **Parameters** cell, change `run_id` to `"run_003"`. Run the cell.
-6. Run the **Build**, **Check**, and **Write** cells again. Then run the **Runs** cell.
+**Expected by run:** `run_001` has 12 lines and `run_002` has 1.
+
+4. Follow the **No-change rerun** row in the table. Leave Bronze as it is.
 
 **Expected:** **Build** prints `read 0 new Bronze rows`. The counts by run are the same, 12 and 1. Nothing was read, so nothing was written twice.
 
 ### Step 6 — Late data and replay
 
-**Who:** you.  
-**Starting state:** Silver holds 13 lines. Quarantine holds 6 open rows, for items 14 to 18. Item 18 failed Rule 27 because variant 99 didn't exist.  
-**Why:** data can arrive late. The parent row that was missing at run 1 shows up later, and the rows that waited for it sit in quarantine. A normal run reads only new rows, so it never looks at them again.
+Item `18` is in quarantine because its variant was missing. **Replay** means checking the quarantined item again after the reference data arrives.
 
-1. Add a cell and run the code below. It adds variant 99 to Bronze: the late data.
+1. Insert the late variant `99` into Bronze.
 
 ```python
 # Late data: variant 99 arrives in Bronze
@@ -531,17 +499,30 @@ spark.sql(f"UPDATE quarantine.order_item SET resolved_at = current_timestamp(), 
 print("silver_rows:", spark.table("dbo.silver_order_line").count(), "| open in quarantine:", spark.table("quarantine.order_item").filter("resolved_at IS NULL").count())
 ```
 
-**Expected:** `silver_rows: 14 | open in quarantine: 5`. Item 18's row is resolved by `run_004`. The 5 open rows are for items 14 to 17.
+**Expected:** `silver_rows: 14 | open in quarantine: 5`. The five open rule-failure rows belong to **four items**, `14` through `17`.
+
+Inspect item `18` in both saved tables.
+
+```python
+display(spark.sql("""
+    SELECT order_item_id, variant_id, line_amount, pipeline_run_id
+    FROM dbo.silver_order_line WHERE order_item_id = 18
+"""))
+display(spark.sql("""
+    SELECT order_item_id, dq_rule, resolved_at, resolved_run_id
+    FROM quarantine.order_item WHERE order_item_id = 18
+"""))
+```
+
+| Before replay | After replay |
+|---|---|
+| Item `18` failed R27 because variant `99` was missing. | Silver has item `18` with variant `99` and line amount `20.00`. Its R27 quarantine row is resolved by `run_004`. |
 
 6. In the **Parameters** cell, change `run_id` to `"run_005"`. Run the cell. Run the two **Replay** cells again.
 
-**Expected:** `held 4 | still failing 4 | passed 0`, then `silver_rows: 14 | open in quarantine: 5`. A second replay changes nothing.
+**Expected:** `held 4 | still failing 4 | passed 0`, then `silver_rows: 14 | open in quarantine: 5`. Silver and open quarantine counts stay the same. The audit records the new replay run.
 
 ### Step 7 — Reconcile the layers
-
-**Who:** you.  
-**Starting state:** Silver holds 14 lines. Quarantine holds 4 open items and 1 resolved item. Bronze holds 23 item rows for 19 items.  
-**Why:** a run that ended without an error can still lose or repeat rows. To **reconcile** is to match what one layer holds to what the next layer kept.
 
 1. Add a cell and run the code below. It starts from the 19 items that Bronze holds, and subtracts the ones that left the flow on purpose.
 
@@ -554,7 +535,7 @@ n_silver = spark.table("dbo.silver_order_line").count()
 print(f"latest items in Bronze {n_keys} | soft deleted {n_gone} | open in quarantine {n_open} | in Silver {n_silver} | difference {n_keys - n_gone - n_open - n_silver}")
 ```
 
-**Expected:** `latest items in Bronze 19 | soft deleted 1 | open in quarantine 4 | in Silver 14 | difference 0`. Every item is in exactly one place.
+**Expected:** **19 latest Bronze items = 1 soft-deleted item + 4 open quarantine items + 14 Silver items**. The difference is `0`.
 
 2. Add a cell and run the code below. It is Rule 36, a **warning**, not a failure. It lists the orders whose Silver lines don't add up to the order total.
 
@@ -569,11 +550,9 @@ sums = spark.table("dbo.silver_order_line").groupBy("order_id").agg(F.sum("line_
 
 **Expected:** two orders. Order 1002 has total 250.00 and lines 260.00 (the corrected price). Order 1008 has total 70.00 and lines 0.00 (its only item was soft deleted). Both stay in Silver. A person decides what each one means.
 
-### Step 8 — The same job in Dataflow Gen2
+### Step 8 — Repeat two checks in Dataflow Gen2
 
-**Who:** you.  
-**Starting state:** `dbo.bronze_order_item` holds 23 rows for 19 items. Silver holds 14 lines.  
-**Why:** **Dataflow Gen2** is Fabric's low-code editor for cleaning data. The exam asks when to choose it and when to choose a notebook. Build a small one and see what it can and can't do.
+Use **Dataflow Gen2** to remove exact duplicates and keep rows with positive quantity. Compare the saved output with the notebook’s version-aware Silver table.
 
 1. In your workspace, select **+ New item**, then search for and select **Dataflow Gen2**.
 2. In **Name**, enter `df_s20_order_item`. Leave every other setting as it is. Select **Create**.
@@ -582,7 +561,15 @@ sums = spark.table("dbo.silver_order_line").groupBy("order_id").agg(F.sum("line_
 5. On the `quantity` header, open the filter arrow. Select **Number filters**, then **Greater than...**, enter `0`, and select **OK**.
 6. In the **Query settings** pane on the right, scroll to the bottom and select **Choose data destination**. Select **Lakehouse**, then **Next**. Choose `lh_ecomsphere_s20` and the new table name `silver_order_line_dataflow`. Select **Next**, choose the update method **Replace**, and select **Save settings**.
 7. Select **Publish** in the lower-right corner. Wait until the spinner beside the dataflow stops.
-8. Back in your notebook, add a cell and run the code below. It counts the rows the dataflow wrote, and the distinct items.
+8. Back in the notebook, inspect the saved Dataflow table, then count its rows and distinct items.
+
+```python
+display(spark.sql("""
+    SELECT * FROM dbo.silver_order_line_dataflow
+    ORDER BY order_item_id, updated_at
+    LIMIT 5
+"""))
+```
 
 ```python
 # Dataflow: what did the dataflow write?
@@ -592,20 +579,20 @@ print(df.count(), "rows,", df.select("order_item_id").distinct().count(), "disti
 
 **Expected:** `21 rows, 18 distinct order_item_id`. The dataflow removed the one exact repeat (item 5) and the zero-quantity row (item 16). It still holds several versions of items 2 and 9, keeps the soft-deleted version, and gives no reason for what it removed.
 
-| | Notebook (this lesson) | Dataflow Gen2 |
+| | Notebook exercise | Dataflow exercise |
 |---|---|---|
-| Rejected rows kept with a reason | Yes, in quarantine | No: a filtered row is gone |
-| Rules held as data | Yes, `meta.dq_rule` | No: each rule is a query step |
-| Rerun without repeating rows | `MERGE` and a watermark | Replace or append the whole table |
+| Rows retained | Latest valid version of each item | Every row passing the two query steps |
+| Rules and rejects | `meta.dq_rule` and saved quarantine reasons | Remove Duplicates and Quantity filter steps |
+| Write behavior | Incremental `MERGE` with a watermark | Replace the destination table |
 
-Use a dataflow for quick cleaning of one table. Use a notebook when the rules need state, reasons, or replay.
+<details>
+<summary><strong>Reset the exercise</strong></summary>
 
-### Start again
+1. In the same notebook, run Step 1b from **Parameters** through **Seed**. Use `run_001` and `max_reject_pct = 35`.
+2. Continue from Step 2. The **Seed** cell drops and recreates the exercise data, so use it only in this session’s Lakehouse.
+3. To repeat Step 8 from a blank dataflow, delete `df_s20_order_item` and its output table `dbo.silver_order_line_dataflow` before recreating them.
 
-1. Open `nb_s20_silver_order_line`. In the **Parameters** cell, set `run_id` to `"run_001"` and `max_reject_pct` to `35`. Run it.
-2. Run the cells that start `# Setup`, then the **Seed** cell. It drops every table and writes the Bronze tables again.
-3. To redo Step 4 or later, run the cells that start `# Rules`, `# Latest`, and `# Tables`, then continue from Step 4.
-4. To repeat Step 8, delete the dataflow and the table `silver_order_line_dataflow`.
+</details>
 
 ## Check your understanding
 
@@ -613,12 +600,27 @@ Use a dataflow for quick cleaning of one table. Use a notebook when the rules ne
 2. Order 1004 has 2 items, 2 payments, and 2 shipments. Which step keeps it at 2 lines, and what stops the run if that fails?
 3. The gate was set to 10 and the run stopped. What was written?
 
+<details>
+<summary><strong>Lakehouse tables</strong></summary>
+
+| Table | What it holds |
+|---|---|
+| Five `dbo.bronze_*` tables | Orders, order items, product variants, payments, and shipments |
+| `meta.dq_rule` | One row per check |
+| `dbo.silver_order_line` | One line per accepted order item |
+| `quarantine.order_item` | One row per item and failed rule, with its reason and resolution status |
+| `dbo.silver_data_quality_audit` | One row per rule and run |
+| `meta.silver_watermark` | The history of processed Bronze ingestion timestamps |
+| `dbo.silver_order_line_dataflow` | The result of the two Dataflow Gen2 checks |
+
+</details>
+
 ## FAQ
 
 <details>
 <summary><b>Why is an older version of an item not quarantined?</b></summary>
 
-An older version isn't a bad row. It is history, and Bronze keeps it. The lab's `invalid_df` for Rule 21 lists the versions that lost, to show them. In production they stay in Bronze. Quarantine is for rows that couldn't be trusted.
+Bronze keeps older versions as source history. The load picks the latest item version before it applies the quality rules. Quarantine holds the candidate rows that fail those checks.
 
 </details>
 
