@@ -2,9 +2,20 @@
 
 **60 minutes · Lakehouse · Notebook · Delta · Dataflow Gen2**
 
+## Understand the order data
+
+A customer buys **two blue T-shirts in size M** and **one pair of black jeans in size 32**. That’s **one order, two order lines, and three units**.
+
+| Term | Meaning in this exercise |
+|---|---|
+| **Order** | The whole purchase. Both lines share the same `order_id`. |
+| **Product** | What the store sells, such as a T-shirt. |
+| **Product variant** | A specific version of a product, such as a blue T-shirt in size M. Each variant has a `variant_id`. |
+| **Order line (order item)** | One entry in the order. The blue T-shirts share one `order_item_id` and have a quantity of two. In this exercise, “item” means the order line. |
+
 ## What you will build
 
-Build a Silver table with **one row per order item**. Keep the latest version, enrich it with payment and shipment status, and save any rejected item with its rule and reason. Then replay a rejected item after its missing product variant arrives.
+**Bronze** holds the source records, including repeated rows and earlier versions of an order line. **Silver** holds one current, validated row per accepted order line, with its payment and shipment status. **Quarantine** keeps lines that fail a rule, along with the reason.
 
 ## How the data moves
 
@@ -12,20 +23,21 @@ Build a Silver table with **one row per order item**. Keep the latest version, e
 flowchart TD
     A["Bronze order items"] --> B["Select latest versions and set deleted items aside"]
     B --> C["Apply six quality rules"]
-    C --> D{"Reject rate within limit?"}
+    C --> D{"Can the batch proceed?"}
     D -->|No| E["Stop the run"]
     D -->|Yes| F["Merge valid lines into Silver"]
     D -->|Yes| G["Save rejects in quarantine"]
-    G --> H["Replay after reference data arrives"]
+    G --> H["Recheck after missing data arrives"]
     H -->|Item passes| F
     F --> I["Reconcile latest Bronze items"]
     G --> I
+    B -->|Deleted items| I
 ```
 
-- **First run.** Read Bronze, check the gate, write Silver, quarantine and audit, then save the watermark.
-- **Incremental run.** Use the watermark to read newly ingested item rows. Keep the newer Silver version when an older source row arrives late.
-- **Replay.** Use open quarantine records to check rejected items again. Variant `99` lets item `18` pass.
-- **Reconciliation.** Account for **19 latest Bronze items** across deleted items, open quarantine and Silver.
+- **Quality gate.** Before writing results, check how many order lines failed. If the share is above the limit you set, stop the run. If the batch passes, save valid lines to Silver and failed lines to quarantine.
+- **Watermark.** After a successful write, save how far you read in Bronze. The next run uses this saved position to find newly ingested rows.
+- **Replay.** A line may fail because related data is missing. For example, its product variant may be absent from the product catalog. Once the variant arrives, check the saved line again. If it passes, write it to Silver and mark the quarantine record resolved.
+- **Reconciliation.** Check that the latest order lines in Bronze are accounted for across Silver, open quarantine, and lines marked deleted.
 
 ## Exercise map
 
@@ -35,20 +47,22 @@ Each numbered code block is one Python cell. **Cell numbers refer to the labels 
 
 | Step | What you will see |
 |---|---|
-| [1. Set up Bronze](#step-1--create-the-lakehouse-and-the-bronze-tables) | 21 Bronze rows for 18 order items |
-| [2. Check two rules directly](#step-2--run-the-rules-one-cell-at-a-time) | Which items fail the order and quantity checks |
-| [3. Save the rules](#step-3--put-the-rules-in-a-table) | Six rules in a Delta table |
-| [4. Build Silver and quarantine](#step-4--run-1-build-check-and-write) | The gate stops at 10%. At 35%, 12 items reach Silver and 5 go to quarantine. |
-| [5. Load incrementally](#step-5--run-2-and-a-rerun) | Two Bronze rows arrive. One new item reaches Silver. |
-| [6. Replay an item](#step-6--late-data-and-replay) | Item 18 moves from quarantine to Silver after variant 99 arrives. |
-| [7. Reconcile the layers](#step-7--reconcile-the-layers) | All 19 latest Bronze items are accounted for. |
-| [8. Try the two checks in Dataflow Gen2](#step-8--repeat-two-checks-in-dataflow-gen2) | See what exact deduplication and quantity filtering do. |
+| [1. Set up Bronze](#step-1--create-the-lakehouse-and-the-bronze-tables) | Inspect the raw order lines and see where versions repeat. |
+| [2. Check two rules directly](#step-2--run-the-rules-one-cell-at-a-time) | Find lines with a missing order or an invalid quantity. |
+| [3. Save the rules](#step-3--put-the-rules-in-a-table) | Put the checks in a table and identify the latest version of each line. |
+| [4. Build Silver and quarantine](#step-4--run-1-build-check-and-write) | Decide whether the batch can proceed, then check the saved results. |
+| [5. Load incrementally](#step-5--run-2-and-a-rerun) | Read new arrivals and keep the newer line when an old version arrives late. |
+| [6. Replay an item](#step-6--late-data-and-replay) | Recheck a quarantined line after its missing product variant arrives. |
+| [7. Reconcile the layers](#step-7--reconcile-the-layers) | Account for the latest order lines in Bronze. |
+| [8. Try the two checks in Dataflow Gen2](#step-8--repeat-two-checks-in-dataflow-gen2) | Compare exact deduplication and quantity filtering with the Silver output. |
 
 ## Exercise
 
 ### Step 1 — Create the Lakehouse and the Bronze tables
 
-Bronze gives you the source history for the exercise. It keeps duplicate and older versions, along with soft deletes. The **21 rows for 18 item IDs** give you a baseline for deciding which version belongs in Silver.
+Think of Bronze as a record of what arrived. An updated price can arrive as another row for the same order line. A deletion can also arrive as a row marked `is_deleted = true`. Both are useful when you trace a change later.
+
+The exercise creates five Bronze tables. **Order items** hold the lines you’ll process. **Orders** and **product variants** tell you whether the references exist. **Payments** and **shipments** add status to the finished Silver lines.
 
 #### 1a — Create the Lakehouse and the notebook
 
@@ -187,7 +201,9 @@ bronze_orders: 13 rows, 12 distinct order_id
 
 ### Step 2 — Run the rules one cell at a time
 
-Trace two failures directly to their source values first. Once you can explain why the items failed, you can recognize those same checks when the next step runs them from a rule table.
+Start with two questions you can answer from the data. **Does the line belong to a real order?** Check its `order_id` against the orders table. **Does the line have a positive quantity?** Check the value on the line itself.
+
+This step displays which rows pass and fail. In Step 3 you’ll save the rule definitions so they can be applied together.
 
 Run the two checks on Bronze. **Rule 26** checks that the order exists. **Rule 32** checks that the quantity is greater than zero. A missing value fails the check.
 
@@ -218,7 +234,13 @@ The cell displays the rejects. The quarantine table count is still **0**.
 
 ### Step 3 — Put the rules in a table
 
-Save the checks as data so the Silver run can read the rule type, field and reason and audit each rule by ID. Select the latest version of each item before checking it so that Bronze history stays separate from current failures.
+A row in the rules table tells the notebook **what to check** and **what reason to save** if a line fails. The first two cells set up the rule definitions and how to apply them. The last cell checks which order line versions will enter the load.
+
+| Rule family | What you check |
+|---|---|
+| Completeness | The order ID and variant ID are present. |
+| References | The order and variant exist in their source tables. |
+| Allowed values | Quantity is above zero and unit price is zero or more. |
 
 1. Save the six rules to `meta.dq_rule`. Each row defines one check. `param` holds the limit or the reference list the check uses.
 
@@ -282,7 +304,9 @@ The first load turns the Bronze history into a current Silver table. It decides 
 
 #### 4a — Build the candidate items
 
-Build the candidates from the latest live item rows. Set soft deletes aside for the Silver write. Reduce payment and shipment records to one row per order so enrichment can preserve one Silver line per item.
+A **candidate** is a current order line that is ready for quality checks. Start by deciding which Bronze version is current. Set deleted lines aside for the Silver delete operation.
+
+Before adding payment and shipment status, choose **one payment and one shipment per order**. An order can have multiple payment attempts and shipment records. Selecting one of each keeps those records from multiplying its order lines when you join them.
 
 1. Create the four tables used by the load. The **watermark** records the latest Bronze ingestion timestamp processed by a successful run. It starts at `1900-01-01`, so the first run reads every Bronze item row.
 
@@ -339,6 +363,11 @@ def build_lines(valid, payment, shipment, run_id):
 
 4. Add a cell and run the code below. It reads only the Bronze rows newer than the watermark, keeps the latest version of each item, and sets the soft-deleted ones aside.
 
+| What you start with | What you do | What moves forward |
+|---|---|---|
+| 21 Bronze item rows | Keep the latest row for each order line ID. | 18 current lines |
+| 18 current lines | Set aside the line marked deleted. | 17 lines for quality checks and 1 deletion for the Silver write |
+
 **Cell 14 · Build**
 
 ```python
@@ -355,7 +384,9 @@ print(f"read {batch.count()} new Bronze rows | latest versions {items.count()} |
 
 #### 4b — Check the rules and apply the gate
 
-The gate decides whether the **whole batch** may continue. It counts distinct rejected items once each, even when an item fails several rules. Compare **29.4%** with both thresholds before moving on to the write.
+The rule checks decide **which lines fail**. The quality gate makes a separate decision about the **whole batch**. It compares the share of failed lines with an allowed limit before result rows can be written.
+
+An order line can fail twice, for example when its order ID is missing and the order lookup also fails. The gate counts that line once. The audit counts both rule failures.
 
 1. Add a cell and run the code below. It defines `check_items`, which applies every active rule and returns the failures, one audit row for each rule, and the count checked. Each failure keeps the whole Bronze row as JSON in `raw_row`.
 
@@ -378,7 +409,12 @@ def check_items(items, orders, variants, run_id):
 ```
 
 2. Set `max_reject_pct = 10` in **Cell 01 · Parameters** and run it.
-3. Add and run **Cell 16 · Check**.
+3. Add and run **Cell 16 · Check**. In this batch, **5 of the 17 lines checked fail**, so the reject rate is **29.4%**.
+
+| Limit you set | Decision with a 29.4% reject rate |
+|---|---|
+| 10% | Stop the run before writing result rows. |
+| 35% | Let the batch proceed. Save the passing lines and the rejected lines in their respective tables. |
 
 **Cell 16 · Check**
 
@@ -401,7 +437,17 @@ if pct > max_reject_pct:
 
 #### 4c — Write and inspect the results
 
-Once the gate passes, save the rule failures and audit, then merge the valid lines into Silver and apply soft deletes. Record the new watermark after these writes so the next run starts after the Bronze rows already processed.
+Once the gate passes, write the data in this order.
+
+```mermaid
+flowchart LR
+    G{"Quality gate"} -->|Pass| Q["Save quarantine and audit"]
+    G -->|Fail| X["Stop before writing results"]
+    Q --> S["Merge into Silver and apply deletes"]
+    S --> W["Save the watermark"]
+```
+
+**Save the watermark last.** It tells the next run which Bronze rows have been handled. Saving it before the other writes could cause a rerun to skip rows that never reached their destination.
 
 1. Add a cell and run the code below. It defines `write_rejects`. Quarantine uses `MERGE` on the item and the rule, so a rerun adds no rows. The audit replaces the rows of the same `run_id`.
 
@@ -497,7 +543,14 @@ spark.sql("SELECT order_item_id, line_amount, payment_status, shipment_status FR
 
 ### Step 5 — Run 2 and a rerun
 
-Use two timestamps to make two decisions. The **ingestion timestamp** tells you whether a row is new to this run. The **source update timestamp** tells you whether it is new enough to replace its Silver version. Compare item `2` with the new item `19`, then run again with Bronze unchanged.
+A row can arrive today even though it describes an older change. Use the two timestamps to answer different questions.
+
+| Question | Timestamp used |
+|---|---|
+| Should this run read the Bronze row? | Compare when it **arrived in Bronze** (`_ingest_ts`) with the saved watermark. |
+| Can this row replace the Silver line? | Compare when it **changed in the source** (`updated_at`) with the version already saved in Silver. |
+
+In this run you’ll read an older version of an existing line and a genuinely new line. Then you’ll run again with the same Bronze data.
 
 1. Add a cell and run the code below. It adds the second load to Bronze: order 1012, its item 19, and the older version of item 2.
 
@@ -545,7 +598,22 @@ spark.sql("SELECT order_item_id, unit_price, line_amount, pipeline_run_id FROM d
 
 ### Step 6 — Late data and replay
 
-The arrival of variant `99` changes the result of item `18`’s reference check. It adds no new order-item row, so the normal incremental input is empty. **Replay** uses the saved quarantine record to check item `18` again against the current product variants.
+In quarantine you saw **R27 on order item `18`**. The line refers to **variant `99`**, which was missing from the product variant table. Adding the variant fixes that reference, but the original order item has no new arrival for the watermark to pick up.
+
+| Path | What it reads |
+|---|---|
+| Regular incremental load | Bronze order-item rows that arrived after the watermark |
+| Replay | Open quarantine records, checked against the current reference tables |
+
+```mermaid
+flowchart LR
+    Q["Open quarantine"] --> C{"Passes checks now?"}
+    C -->|Yes| S["Write to Silver"]
+    S --> R["Mark quarantine row resolved"]
+    C -->|No| K["Keep in quarantine"]
+```
+
+You’ll add the late variant, check the usual incremental input, and then replay the saved order line.
 
 1. Insert the late variant `99` into Bronze.
 
@@ -619,7 +687,15 @@ display(spark.sql("""
 
 ### Step 7 — Reconcile the layers
 
-Check that every latest Bronze item is accounted for as deleted, still quarantined or in Silver. Then run the separate order-total warning to see a business discrepancy that leaves the Silver rows available for investigation.
+Check that the latest Bronze order lines are accounted for in three groups. Count **distinct order line IDs** in quarantine because the same line can have multiple rule failures.
+
+| Group | What it means |
+|---|---|
+| Deleted | The latest Bronze version says the line was deleted. |
+| Open quarantine | The latest line still has an unresolved failure. |
+| Silver | The line passed the checks, including any replay that resolved its failure. |
+
+After this check, compare order totals with the Silver line amounts. A mismatch is an investigation warning. Both orders stay available in Silver.
 
 1. Add a cell and run the code below. It starts from the 19 items that Bronze holds, and subtracts the ones that left the flow on purpose.
 
