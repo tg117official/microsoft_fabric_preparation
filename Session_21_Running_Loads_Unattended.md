@@ -20,38 +20,25 @@ flowchart LR
 
 The **file log** answers “Which versions of these files have already loaded?” The **run log** answers “What happened this time?” A run can succeed and load zero files if everything in the folder is already up to date.
 
-**Approaches, one after the other**
-
-| Approach | What it does | What you see | What it still can't do |
-|---|---|---|---|
-| **1. Run by hand.** Step 2. | You select **Run**. | 6 rows. | Run when you are away. |
-| **2. Run on a schedule.** Step 3. | The pipeline runs every 5 minutes. | 11 rows without selecting **Run**. A later run loads 0 files. | React as soon as a file arrives. |
-| **3. Run when a file arrives.** Step 4. | An upload starts the pipeline. | 13 rows, with the file name in the run log. | Catch an event it missed. |
-| **4. Use both.** Step 5. | The trigger loads new files. The schedule catches what was missed and reports failures. | A bad file fails the run and rows stay at 13. The fixed file: 15 rows. | Tell you that a file you expected never came. |
-
 ## Exercise map
 
 Use a Fabric workspace on an active Trial or paid capacity where you can create items, and a plain-text editor. You’ll upload small CSV files directly into OneLake.
 
-| Time | Step | What you will check |
-|---|---|---|
-| 0–10 min | [1. Prepare the Lakehouse and notebooks](#step-1--create-the-lakehouse-and-the-notebooks) | Where files land and where load results are stored |
-| 10–16 min | [2. Run by hand](#step-2--build-the-pipeline-and-run-it-by-hand) | Whether the pipeline can load a file and save the result |
-| 16–28 min | [3. Run on a schedule](#step-3--run-the-pipeline-on-a-schedule) | Whether a clock-based run finds a new file |
-| 28–40 min | [4. Run when a file arrives](#step-4--run-the-pipeline-when-a-file-arrives) | Whether an upload starts the pipeline |
-| 40–49 min | [5. Handle a bad file](#step-5--handle-a-bad-file) | How to spot the error, correct the input and verify recovery |
-| 49–52 min | [6. Stop automatic runs](#step-6--turn-everything-off) | Whether both automatic start paths are off |
-| 52–60 min | [7. Choose an ingestion tool](#step-7--choose-an-ingestion-tool) | Which tool fits each requirement |
+| Step | What you will check |
+|---|---|
+| [1. Prepare the Lakehouse and notebooks](#step-1--create-the-lakehouse-and-the-notebooks) | Where files land and where load results are stored |
+| [2. Run by hand](#step-2--build-the-pipeline-and-run-it-by-hand) | Whether the pipeline can load a file and save the result |
+| [3. Run on a schedule](#step-3--run-the-pipeline-on-a-schedule) | Whether a clock-based run finds a new file |
+| [4. Run when a file arrives](#step-4--run-the-pipeline-when-a-file-arrives) | Whether an upload starts the pipeline |
+| [5. Handle a bad file](#step-5--handle-a-bad-file) | How to spot the error, correct the input and verify recovery |
+| [6. Stop automatic runs](#step-6--turn-everything-off) | Whether both automatic start paths are off |
+| [7. Choose an ingestion tool](#step-7--choose-an-ingestion-tool) | Which tool fits each requirement |
 
 Use the numbered labels in this lab to find Python cells. CSV blocks go in your text editor. The trigger expression goes in the pipeline activity.
 
 ## Exercise
 
 ### Step 1 — Create the Lakehouse and the notebooks
-
-**Who:** you.  
-**Starting state:** an empty workspace for today.  
-**Why:** every run, however it starts, uses the same folder, load notebook, and tables.
 
 Create the inbox and two notebooks. Add Cells **01–04** to `nb_s21_load`. The pipeline will run those cells in order. Add **Cell 05** to `nb_s21_check` so you can inspect the results after each run.
 
@@ -187,9 +174,7 @@ This matters today because one upload can start more than one run.
 
 ### Step 2 — Build the pipeline and run it by hand
 
-**Who:** you.  
-**Starting state:** `lh_ecomsphere_s21` has an empty folder `Files/inbox`. `nb_s21_load` holds Cells **01–04** and `nb_s21_check` holds Cell **05**. Nothing has run.  
-**Why:** the schedule and the trigger will start this same pipeline. This first run checks the file, the pipeline, and the saved output together.
+Run the same notebook that the schedule and trigger will use later. This first run lets you verify the file, pipeline wiring and saved output together.
 
 1. In your text editor, create a file with the 7 lines below. Save it as `reviews_001.csv`.
 
@@ -241,10 +226,6 @@ LIMIT 5
 
 ### Step 3 — Run the pipeline on a schedule
 
-**Who:** you.  
-**Starting state:** Bronze holds 6 rows. `pl_s21_load` has run once, by hand. `Files/inbox` holds `reviews_001.csv`.  
-**Why:** a schedule runs the load when nobody is there.
-
 Let the clock start the pipeline every five minutes. Upload a second file between runs. The next run should find it, and an empty run should report zero files.
 
 > [!IMPORTANT]
@@ -295,12 +276,9 @@ A shorter interval shortens the wait and adds more empty runs.
 
 ### Step 4 — Run the pipeline when a file arrives
 
-**Why:** the load reacts to an upload instead of the clock. The trigger starts the same pipeline and passes the file name into the run log.
+Switch from checking by the clock to reacting to an upload. The trigger starts the existing pipeline and passes the event file name into the run log.
 
 #### 4a — Pass the file name to the notebook
-
-**Who:** you.  
-**Starting state:** Bronze holds 11 rows. The schedule of `pl_s21_load` is off.
 
 The notebook scans the inbox on every run. The file name in `trigger_file` helps you trace the event that started a run. A run with no file name in its event metadata uses an empty value.
 
@@ -321,8 +299,6 @@ The notebook scans the inbox on every run. The file name in `trigger_file` helps
    *The line gives the file name, or nothing when no file started the run.*
 
 #### 4b — Create the trigger
-
-**Starting state:** `pl_s21_load` is saved with the parameter `trigger_file`.
 
 The event **subject** contains the path of the file involved. Filter it to the inbox so the trigger responds to arrivals in the intended folder.
 
@@ -353,8 +329,6 @@ The event **subject** contains the path of the file involved. Filter it to the i
 
 #### 4c — Upload a file and watch
 
-**Starting state:** Bronze holds 11 rows. The schedule is off. `tr_s21_inbox` is running, if you could create it.
-
 Leave the schedule off. This isolates the file trigger so you can see whether the upload alone starts the pipeline.
 
 1. In your text editor, create a file with the 3 lines below. Save it as `reviews_003.csv`.
@@ -381,10 +355,6 @@ review_id,order_id,rating
 > If new rows keep appearing in the run log with no upload, open `tr_s21_inbox` and select **Stop**. Then check the filter.
 
 ### Step 5 — Handle a bad file
-
-**Who:** you.  
-**Starting state:** the schedule is off. Bronze holds 13 rows and the trigger is running. If you could not create the trigger, Bronze holds 11 rows and `reviews_003.csv` is waiting in the inbox.  
-**Why:** an unattended load fails when nobody is watching, so it has to report the failure and recover.
 
 Turn the schedule back on as a backup for missed events. First make sure the three good files have loaded. Then send a file with a wrong header, find the failure in Monitor and correct the file in the inbox.
 
@@ -432,9 +402,7 @@ A team that does not want repeated failures moves bad files to a separate folder
 
 ### Step 6 — Turn everything off
 
-**Who:** you.  
-**Starting state:** the schedule is on. The trigger is running, if you created it.  
-**Why:** the schedule and the trigger are two separate ways to start the pipeline, and every run uses capacity.
+The schedule and trigger are two separate ways to start the pipeline. Turn off each one so the lab stops starting background runs.
 
 1. Open `pl_s21_load`, select **Schedule**, and turn the schedule's switch off.
 2. If you created `tr_s21_inbox`, open it and select **Stop**.
@@ -445,9 +413,7 @@ A team that does not want repeated failures moves bad files to a separate folder
 
 ### Step 7 — Choose an ingestion tool
 
-**Who:** you.  
-**Starting state:** a requirement, not a tool.  
-**Why:** **when to run** and **how to move or transform data** are separate decisions. Start with what the business needs, then choose the tool.
+Separate the decision about **when to run** from the decision about **how to move or transform data**. Start with what the business needs, then choose the tool.
 
 | Tool | Choose it when | Keeps track of what is loaded |
 |---|---|---|
