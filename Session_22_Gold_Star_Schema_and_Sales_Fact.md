@@ -33,6 +33,8 @@ flowchart TB
     F --- H["Channel"]
 ```
 
+Use the star above to orient yourself. In the exercise, you’ll see **three Silver inputs → six Gold dimensions → one sales fact → a reconciled report**. Steps 1–8 show the changes at each point.
+
 ## Exercise map
 
 | Step | What you will check |
@@ -66,6 +68,38 @@ Create a Lakehouse and a notebook. Then write three small Silver tables to start
 | `dbo.silver_product_master` | Product variant | 4 |
 
 A **product variant** is the exact item sold, such as one size or colour. Here each product has one variant.
+
+#### Silver model · Three tables to start from
+
+The order line carries the source IDs used to find a customer and a product. A product can be missing at this point, which is the case you’ll investigate in Step 2.
+
+```mermaid
+erDiagram
+    direction TB
+    silver_customer_profile ||..o{ silver_order_line : "customer_id"
+    silver_product_master |o..o{ silver_order_line : "variant_id"
+    silver_customer_profile {
+        int customer_id PK
+        string full_name
+        string city
+    }
+    silver_product_master {
+        int variant_id PK
+        string product_name
+        string category
+    }
+    silver_order_line {
+        int order_item_id PK
+        int order_id
+        int customer_id FK
+        int variant_id FK
+        date order_date
+        int quantity
+        decimal line_amount
+    }
+```
+
+**Read the relationship:** one customer can appear on many order lines. In this sample, an order line can have zero or one matching product row in Silver. The key labels show the logical model.
 
 1. In your workspace, select **+ New item**, then search for and select **Lakehouse**. Name it `lh_ecomsphere_s22`, leave **Lakehouse schemas** selected, and select **Create**.
 2. On the ribbon, select **Open notebook → New notebook**. Rename it `nb_s22_gold_sales`.
@@ -187,6 +221,14 @@ The difference is **800.00**. Order line `8` refers to product variant `5`, whic
 | A · By category | Inner `JOIN` to product | The unmatched line was dropped. Its 800.00 is missing from the total. |
 | B · By city | `LEFT JOIN` to customer | The line was retained. It contributes 800.00 to the total. |
 
+```mermaid
+flowchart LR
+    L["Silver line 8: sale value 800"] --> P["Inner join to products"]
+    L --> C["Left join to customers"]
+    P -->|Variant missing| A["Line dropped"]
+    C -->|Line retained| B["800 included"]
+```
+
 Gold will handle the missing product in one place so reports can share that decision.
 
 ### Step 3 — Plan the star and test simple keys
@@ -196,6 +238,14 @@ Gold will handle the missing product in one place so reports can share that deci
 The **grain** is what one row represents. Here, **one fact row is one order line**.
 
 Think back to the order with two lines. It needs two fact rows. If the whole order has one payment of 800.00 and you copy that amount to both lines, summing it gives **1,600.00**. Each line can carry its own sales amount. An order-level payment needs its own grain.
+
+```mermaid
+flowchart TB
+    O["One order"] --> A["Mouse line: quantity 2"]
+    O --> B["Keyboard line: quantity 1"]
+    A --> F1["Fact row for the mouse line"]
+    B --> F2["Fact row for the keyboard line"]
+```
 
 | Silver column | Where it goes in Gold | Why |
 |---|---|---|
@@ -217,6 +267,67 @@ The **natural key** identifies a record in the source. For example, `variant_id`
 | Silver order line | Variant `2`, quantity `2`, unit price `150.00` |
 | Gold sales fact | Product key `2`, sales amount `300.00` |
 | Gold product dimension | Product key `2` describes Wireless Mouse in Computing. |
+
+#### Gold model · The complete star
+
+**PK** marks the field that identifies a row. **FK** marks a field that points to a dimension row. Each Gold dimension row can describe many fact rows. In this lab, every fact key has one dimension match, including the **Unknown** rows for missing lookups. The date key comes from the calendar.
+
+```mermaid
+erDiagram
+    direction TB
+    dim_date ||..o{ fact_sales_order_item : "order_date_key"
+    dim_customer ||..o{ fact_sales_order_item : "customer_key"
+    dim_product ||..o{ fact_sales_order_item : "product_key"
+    fact_sales_order_item }o..|| dim_payment_method : "payment_method_key"
+    fact_sales_order_item }o..|| dim_order_status : "order_status_key"
+    fact_sales_order_item }o..|| dim_channel : "channel_key"
+    dim_date {
+        int date_key PK
+        date full_date
+        string month_name
+        string day_name
+    }
+    dim_customer {
+        int customer_key PK
+        int customer_id "Source ID"
+        string full_name
+        string city
+    }
+    dim_product {
+        int product_key PK
+        int variant_id "Source ID"
+        string product_name
+        string category
+    }
+    fact_sales_order_item {
+        int order_item_id PK
+        int order_id
+        int order_date_key FK
+        int customer_key FK
+        int product_key FK
+        int payment_method_key FK
+        int order_status_key FK
+        int channel_key FK
+        int quantity
+        decimal unit_price
+        decimal sales_amount
+        timestamp source_updated_at
+    }
+    dim_payment_method {
+        int payment_method_key PK
+        string payment_method_code
+    }
+    dim_order_status {
+        int order_status_key PK
+        string order_status_code
+    }
+    dim_channel {
+        int channel_key PK
+        string channel_code
+    }
+```
+
+The diagram shows logical keys and reporting joins. The notebook checks the fact grain and merges rows using `order_item_id`.
 
 The matching numbers in this example come from the sample data. The source ID and Gold key have different roles.
 
@@ -252,6 +363,14 @@ display(number_products(today).selectExpr("product_name", "product_key AS key_to
 
 **Expected:** every key moves by one. Headphones goes from 1 to 2.
 
+```mermaid
+flowchart LR
+    F["Saved fact points to product key 1"] --> A["Original numbering"]
+    F --> B["Number again after a new product"]
+    A --> H["Key 1: Headphones"]
+    B --> S["Key 1: Bluetooth Speaker"]
+```
+
 A fact row saved today with `product_key` 1 means Headphones. Tomorrow key 1 means Bluetooth Speaker. A key must stay with its product for as long as the table exists.
 
 ### Step 4 — Build the date, customer and product dimensions
@@ -262,6 +381,17 @@ Now give each row a key that stays. Assign a key when a dimension row first arri
 |---|---|
 | Date | The calendar date is written as a number, such as `20261201`. This lab covers December 2026. |
 | Customer, product and the three code dimensions | New records get a Gold key. Each of these five dimensions also has an **Unknown** row with key `-1`. |
+
+```mermaid
+flowchart LR
+    A["Read a customer or product"] --> B{"Source ID known?"}
+    B -->|Yes| C["Keep its Gold key"]
+    B -->|No| D["Assign the next Gold key"]
+    C --> E["Merge the dimension row"]
+    D --> E
+```
+
+The loader makes this decision for customer, product and each code dimension. The date dimension builds keys directly from dates.
 
 1. Add **Cell 07** and run it. It defines the one function that loads any dimension. It has no output.
 
@@ -357,6 +487,16 @@ display(spark.table("gold.dim_product").orderBy("product_key"))
 ### Step 5 — Build the three code dimensions
 
 Build short lookup lists for payment method, order status and channel. Reports can use them to filter the same sales rows. The three lists use the same stable-key rules as customer and product.
+
+```mermaid
+flowchart LR
+    A["Read the codes from Silver"] --> B["Keep distinct non-null codes"]
+    B --> C["Payment method dimension"]
+    B --> D["Order status dimension"]
+    B --> E["Channel dimension"]
+```
+
+For example, many lines can arrive through `WEB`. They share one `WEB` row in `dim_channel`.
 
 1. Add **Cell 11** and run it. For each code, it takes the different values found in Silver.
 
@@ -493,6 +633,17 @@ WHERE product_key = -1
 
 Update the dimensions before the fact so new lookup keys are available when the fact is built. You’ll see a new channel, an order status change and a late product. Then you’ll repeat the load with the same source data.
 
+```mermaid
+flowchart LR
+    A["Read current Silver tables"] --> B["Merge dimensions first"]
+    B --> C{"Compare each line with Gold"}
+    C -->|New item ID| D["Insert a fact row"]
+    C -->|Changed values| E["Update the fact row"]
+    C -->|Same values| F["Leave existing row as is"]
+```
+
+Cells **17–18** demonstrate inserts and an update. **Cell 19** repairs one lookup. **Cell 20** repeats the same data so you can check the result when values haven’t changed.
+
 1. Add **Cell 16** and run it. It only defines the function.
 
 **Cell 16 · The full Gold load**
@@ -535,6 +686,15 @@ display(spark.table("gold.dim_channel").orderBy("channel_key"))
 ```
 
 **Expected:** `rows: 14 | inserted: 2 | updated: 1`. `STORE` is added with key 3, and APP and WEB keep keys 1 and 2.
+
+```mermaid
+flowchart LR
+    A["Variant 5 arrives in Silver"] --> B["Add Laptop Stand to Gold product"]
+    B --> C["Find product key 5"]
+    C --> D["Update order line 8 in Gold"]
+```
+
+The lookup now supplies a real product key for the existing fact row. The merge matches on the order item ID, so the **800.00 sale stays on the same line**.
 
 4. Add **Cell 19** and run it. The missing product finally reaches Silver.
 
@@ -590,6 +750,17 @@ display(spark.sql("SELECT COUNT(*) AS unknown_products FROM gold.fact_sales_orde
 ```
 
 **Expected:** both layers show **14** lines and **7900.00**. `unknown_products` is 0.
+
+```mermaid
+flowchart TD
+    A["Gold sales fact"] --> B["Join Date for the month"]
+    A --> C["Join Product for the category"]
+    B --> D["Group by month and category"]
+    C --> D
+    D --> E["Check category totals equal 7900"]
+```
+
+The dimensions provide the labels. The amount you add comes from the fact table.
 
 2. Add **Cell 22** and run it. It joins the fact to two dimensions.
 
