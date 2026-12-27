@@ -11,7 +11,13 @@ Two people build reports from the same eComSphere sales data in **Silver**. One 
 | By product category | 6,700.00 |
 | By customer city | 7,500.00 |
 
-Both reports are meant to cover the same order lines. **Where could an 800.00 sale disappear between the source and the report?** Keep that question in mind when you run the two queries.
+Both reports are meant to cover the same order lines. **Where could an 800.00 sale disappear between the source and the report?** In Step 2, you’ll use the two queries to find out. Then you’ll decide what Gold must do to keep that sale in the total.
+
+## Why build a Gold layer?
+
+Silver gives you trusted order lines, customers and products. As more reports use those records, someone has to decide **which rows count as sales, what each row represents, how to group it, and what to do when details are missing**. If each report makes those decisions independently, the totals can drift.
+
+**Gold prepares data for a defined business use.** Here, the business needs sales by product category, customer city and month. A star schema gives these reports one set of sales measurements and reusable lookup tables for grouping and filtering.
 
 ## What you will build
 
@@ -35,18 +41,16 @@ flowchart TB
 
 Use the star above to orient yourself. In the exercise, you’ll see **three Silver inputs → six Gold dimensions → one sales fact → a reconciled report**. Steps 1–8 show the changes at each point.
 
-## Exercise map
+## Session agenda
 
-| Step | What you will check |
-|---|---|
-| [1. Create the Silver tables](#step-1--create-the-silver-tables) | 12 order lines to start from |
-| [2. Find the missing sale](#step-2--find-the-missing-sale) | Where a report loses an order line |
-| [3. Plan the star and test simple keys](#step-3--plan-the-star-and-test-simple-keys) | What one fact row means, and why keys move |
-| [4. Build the date, customer and product dimensions](#step-4--build-the-date-customer-and-product-dimensions) | Keys that stay the same |
-| [5. Build the three code dimensions](#step-5--build-the-three-code-dimensions) | One function, three tables |
-| [6. Load the sales fact](#step-6--load-the-sales-fact) | 12 rows, one with an unknown product |
-| [7. Load new data and a late product](#step-7--load-new-data-and-a-late-product) | Changes update the right rows |
-| [8. Check the result](#step-8--check-the-result) | Nothing lost, nothing counted twice |
+| Time | Design question | What the exercise shows |
+|---|---|---|
+| 0–5 min | **Why do we need Gold?** | Start with the report totals of 6,700.00 and 7,500.00. Predict where the difference came from. |
+| 5–15 min | **What happens when each report builds its own joins?** | [Steps 1–2](#step-1--create-the-silver-tables) · Establish the Silver baseline and find the missing sale. |
+| 15–28 min | **What should one row represent, and how should it keep its links?** | [Step 3](#step-3--plan-the-star-and-test-simple-keys) · Choose the grain, read the ER diagram and observe what happens when keys are regenerated. |
+| 28–44 min | **How do we keep every sale while looking up its details?** | [Steps 4–6](#step-4--build-the-date-customer-and-product-dimensions) · Build the six dimensions and verify the first Gold load. |
+| 44–54 min | **What should change when new data arrives?** | [Step 7](#step-7--load-new-data-and-a-late-product) · Watch a new channel, an updated status and a late product change the model. |
+| 54–60 min | **How do we know Gold is ready to serve a report?** | [Step 8](#step-8--check-the-result) · Reconcile order-line counts and sales value, then run the report. |
 
 ## What you need
 
@@ -59,7 +63,7 @@ Run every code block in one notebook. Add one new cell for each block, in the or
 
 ### Step 1 — Create the Silver tables
 
-Create a Lakehouse and a notebook. Then write three small Silver tables to start from.
+Set up the same starting data for both reports. The total before joining anything is your baseline. It gives you a way to tell whether a reporting query dropped or repeated an order line.
 
 | Silver table | One row for each | Rows |
 |---|---|---:|
@@ -176,7 +180,7 @@ FROM dbo.silver_order_line
 
 ### Step 2 — Find the missing sale
 
-Start the way many teams do: each report joins Silver for itself. Run both queries and compare their totals with **Cell 02**, which counts every order line before any join.
+Two reports build their own joins to Silver. Before running them, ask what should happen to a sale if its product details are missing. Use **Cell 02** as your baseline, then run Cells **03–04** to see what each report does.
 
 1. Add **Cell 03** and run it. It is the first report: sales by category.
 
@@ -229,13 +233,21 @@ flowchart LR
     C -->|Line retained| B["800 included"]
 ```
 
-Gold will handle the missing product in one place so reports can share that decision.
+**Design decision:** Keep the sale in the shared Gold fact. Give missing product details an **Unknown** category until the product arrives. Every report that uses the model can include that value.
 
 ### Step 3 — Plan the star and test simple keys
 
 #### Decide what one fact row represents
 
-The **grain** is what one row represents. Here, **one fact row is one order line**.
+The **grain** is what one row represents. Pick it by asking which events the report needs to count, sum or compare.
+
+| Business question | Grain that fits the question | Why |
+|---|---|---|
+| What did we sell by product and month? | One row per order line | A single order can contain several products. The report needs each line’s product and amount. |
+| How long did an order take to deliver? | One row per order, if measuring whole-order delivery | The time belongs to the whole order. |
+| How many times did customers try to pay? | One row per payment attempt | One order can have multiple attempts. |
+
+**For this Gold sales model, one fact row represents one order line.** That is the level at which quantity and sales amount belong, with enough detail to group by product, customer or date.
 
 Think back to the order with two lines. It needs two fact rows. If the whole order has one payment of 800.00 and you copy that amount to both lines, summing it gives **1,600.00**. Each line can carry its own sales amount. An order-level payment needs its own grain.
 
@@ -267,6 +279,8 @@ The **natural key** identifies a record in the source. For example, `variant_id`
 | Silver order line | Variant `2`, quantity `2`, unit price `150.00` |
 | Gold sales fact | Product key `2`, sales amount `300.00` |
 | Gold product dimension | Product key `2` describes Wireless Mouse in Computing. |
+
+**Why a star here?** The sales events stay in one fact table. The dimensions hold the shared descriptions such as city, category and month. Reports can change their groupings while relying on the same sales amount and the same lookup rules. A summary for a specific dashboard can be built from this detail when needed.
 
 #### Gold model · The complete star
 
@@ -371,7 +385,7 @@ flowchart LR
     B --> S["Key 1: Bluetooth Speaker"]
 ```
 
-A fact row saved today with `product_key` 1 means Headphones. Tomorrow key 1 means Bluetooth Speaker. A key must stay with its product for as long as the table exists.
+In the simulation, a fact saved with product key `1` would change meaning from Headphones to Bluetooth Speaker even though its own fields never changed. **Design decision:** keep each existing Gold key and give a new product the next unused key. Cells **07–12** put that rule into practice.
 
 ### Step 4 — Build the date, customer and product dimensions
 
@@ -486,7 +500,7 @@ display(spark.table("gold.dim_product").orderBy("product_key"))
 
 ### Step 5 — Build the three code dimensions
 
-Build short lookup lists for payment method, order status and channel. Reports can use them to filter the same sales rows. The three lists use the same stable-key rules as customer and product.
+Reports need to filter sales by payment method, order status and channel as well. Build each list once and reuse it. The same stable-key rule applies to these dimensions, so adding a channel later preserves its existing keys.
 
 ```mermaid
 flowchart LR
@@ -540,7 +554,7 @@ Text in the fact also works for a small model. A dimension gives one place to ad
 
 ### Step 6 — Load the sales fact
 
-Look up each line’s Gold keys and keep the line when a lookup fails. A missing product gets key `-1`, which points to **Unknown**. The line still contributes its full sales amount.
+Put the decision from Step 2 into the model. Use the Gold keys to describe each sale. When the product lookup fails, keep the line and assign key `-1`, which points to **Unknown**. **Cell 15** shows the exact sale that disappeared from the Silver category report.
 
 ```mermaid
 flowchart LR
@@ -631,7 +645,13 @@ WHERE product_key = -1
 
 ### Step 7 — Load new data and a late product
 
-Update the dimensions before the fact so new lookup keys are available when the fact is built. You’ll see a new channel, an order status change and a late product. Then you’ll repeat the load with the same source data.
+The model must stay correct as the data changes. Decide which rows should be inserted, which should be updated, and which should stay as they are. Update the dimensions before the fact so each new lookup key is available when the sales lines are built.
+
+| What changes | What the Gold load should do |
+|---|---|
+| Two new order lines arrive through a new channel | Add the channel to its dimension, insert two facts and update the one existing line whose order status changed. |
+| The missing product arrives | Update the product key on the existing fact. Keep its 800.00 sales value. |
+| The same Silver data is loaded again | Keep the same fact rows. The merge should report zero inserts and zero updates. |
 
 ```mermaid
 flowchart LR
@@ -732,7 +752,7 @@ load_gold()
 
 ### Step 8 — Check the result
 
-Prove that Gold holds the same sales as Silver. Then run one report on the star.
+First check the measures at the chosen grain. **Cell 21** compares the order-line count and sales value between Silver and Gold. Then **Cell 22** uses the date and product dimensions to group those same Gold sales rows into report categories.
 
 1. Add **Cell 21** and run it.
 
@@ -785,11 +805,13 @@ Both lookups in this report have a matching dimension row for every fact line. T
 
 To repeat the lab, run **Cell 01**. It drops the Gold tables and writes the first Silver data again. Then run the cells in order. After a new Spark session, start at Cell 01, because the functions are defined in the cells.
 
-## Check your understanding
+## Design a Gold model for a new question
 
-1. You want to add the payment amount of each order to the fact table. An order has two lines. What goes wrong?
-2. Why does the fact table point to `product_key` and not to the product name?
-3. A new sale has a customer that isn't in `dim_customer`. Where does it show in a sales-by-city report?
+Start with the business question. Decide what one row represents, which values you can measure at that level and what you’ll group them by. Choose how to handle missing lookups and later changes. Then write down the source totals and row counts you’ll reconcile.
+
+1. The business wants average delivery time by city. What should one fact row represent if delivery is measured for the whole order?
+2. An order has two lines. What happens if you add its full payment amount to each line and sum the result?
+3. A sale arrives before its customer details. How would you keep its value in a sales-by-city report? What should change when the customer arrives?
 
 ## FAQ
 
