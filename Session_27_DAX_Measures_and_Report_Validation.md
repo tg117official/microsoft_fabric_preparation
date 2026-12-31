@@ -2,37 +2,38 @@
 
 **60 minutes · Lakehouse · Semantic model · DAX · Power BI report**
 
-## Two answers for one average
+## One question, two answers
 
-An eComSphere manager asks for the average order value. Two people build it from the same sales table and get different numbers.
+The eComSphere manager asks, **“How much does a customer spend per order, on average?”** Both analysts start with the same **6,300.00** in completed sales.
 
-| Who | Average order value | What was averaged |
-|---|---:|---|
-| Analyst A | 572.73 | 11 sales lines |
-| Analyst B | 900.00 | 7 orders |
+| Calculation | What gets counted | Answer |
+|---|---|---:|
+| 6,300.00 ÷ 11 | Individual completed order lines | 572.73 |
+| 6,300.00 ÷ 7 | Distinct completed orders | 900.00 |
 
-The gap is **327.27**. An order can have several lines, and Analyst A averaged lines. How do you write the measure so it answers for orders, in every city, and prove it against the table?
+One order can include several products, each recorded on a separate **order line**. Decide which answer the manager needs before writing a formula.
 
 ## The big picture
 
-A **measure** is a named calculation saved in a semantic model. It is written in **DAX**, the formula language of Power BI. A measure is calculated again for every row of a visual, using only the data that row allows. That limit is the row's **filter context**.
-
-The sales table and the report use different **grains**, which means what one row stands for.
-
-| Data | One row represents | Why it exists |
-|---|---|---|
-| Sales table | One product on an order (an order line) | Holds the amounts |
-| Order | All lines with the same order number | What the manager asks about |
-| Report row | One city or one category | What the reader compares |
+| Where | What you do there |
+|---|---|
+| **Gold tables in the Lakehouse** | Keep the sales lines, customer cities, and product categories. Use SQL here to check the results independently. |
+| **Semantic model** | Connect the tables and define reusable calculations called **measures**. Write the measures in **DAX**, the Power BI formula language. |
+| **Power BI report** | Ask the model for results such as sales and average order value by city. |
 
 ```mermaid
 flowchart LR
-    R["Report row: Pune"] --> F["Filter: Pune lines only"]
-    F --> M["Measure calculates"]
-    M --> V["Pune value"]
+    G["Gold tables"] --> M["DAX measures in model"]
+    M --> R["Power BI visuals"]
+    G --> S["Independent SQL check"]
+    R --> C["Compare results"]
+    S --> C
 ```
 
-You build the measures one at a time, watch two of them go wrong, and then check the report against the table.
+Two ideas explain what you will see in the report.
+
+- **Grain** means what one row represents. A sales row represents one order line. An order can span several lines with the same order ID.
+- **Filter context** means which data a calculation can see. The Pune row filters a measure to Pune. The grand total evaluates the measure without that row's city filter.
 
 ## Session agenda
 
@@ -51,7 +52,7 @@ You build the measures one at a time, watch two of them go wrong, and then check
 - A Fabric workspace on an active Trial or paid capacity. Don't use **My workspace**, which does not support Direct Lake models.
 - Permission to create a semantic model and a report, and write permission on the model. The workspace must allow editing data models in the browser. Ask your workspace admin if **New semantic model** or **Write DAX queries** is missing.
 
-A **Cell** runs in a Spark notebook. A **Measure** is pasted into the model. A **Query** runs against the model.
+Run **Cells** in the Spark notebook, create **Measures** in the semantic model, and run **Query 01** in DAX Query View. Keep the notebook, model, and report open in separate tabs as you work.
 
 ---
 
@@ -69,7 +70,7 @@ The sales table has one row for each order line. Each line has an order number, 
 | `gold.dim_customer` | 4 | Each customer's city |
 | `gold.dim_product` | 5 | Each product's category |
 
-Line 12 is cancelled. It tests whether a calculation leaves cancelled sales out.
+Line 12 belongs to John's cancelled order in Pune. Keep it in the source so you can see exactly what changes when the report counts completed sales only.
 
 1. In your workspace, select **+ New item**, then search for and select **Lakehouse**.
 2. Name it `lh_ecomsphere_s27`, leave **Lakehouse schemas** selected, and select **Create**.
@@ -119,7 +120,7 @@ FROM gold.fact_sales_order_item WHERE order_status = 'Completed'"""))
 <details>
 <summary><b>See the saved rows</b></summary>
 
-**Optional Cell 01A · Inspect one customer's lines.** Pune has two customers, Asha (key 1) and John (key 4).
+**Optional Cell 01A · Inspect the Pune order lines.** Pune has two customers, Asha (key 1) and John (key 4). Find an order with two lines and compare it with John's cancelled order.
 
 ```python
 display(spark.sql("""SELECT * FROM gold.fact_sales_order_item
@@ -134,7 +135,15 @@ WHERE customer_key IN (1, 4) ORDER BY order_id, order_item_id"""))
 
 **Work in** · Lakehouse, then semantic model
 
-The model holds the three tables and two **relationships**. A relationship lets a city or a category filter the sales lines.
+A **relationship** tells the model how two tables match. The customer relationship lets the report find Pune's sales lines. The product relationship lets it find sales lines for a category such as Audio.
+
+```mermaid
+erDiagram
+    DIM_CUSTOMER ||--o{ FACT_SALES_ORDER_ITEM : "customer key"
+    DIM_PRODUCT ||--o{ FACT_SALES_ORDER_ITEM : "product key"
+```
+
+One customer or product can appear on many sales lines. For these relationships, the filter travels from the dimension to the sales fact.
 
 1. Open the Lakehouse `lh_ecomsphere_s27`.
 2. Select **New semantic model**.
@@ -161,13 +170,15 @@ The model holds the three tables and two **relationships**. A relationship lets 
 
 **Expected:** two many-to-one relationships, each with a single filter direction.
 
-8. Close the window.
+8. Close the relationship dialog if it is still open. Keep the semantic model tab open for the next step.
 
 ### Step 3 — Replace the dragged column
 
 **Work in** · Report, then semantic model
 
-The quickest report adds the amount column to a table. Power BI then sums every line, whatever its status. John's cancelled order is worth 1,200.00, so predict what Pune will show.
+Start by adding `sales_amount` directly to a report table. Power BI sums the amounts in the current city, including cancelled lines. Then create a named measure that applies the rule **completed sales only** every time the report uses it.
+
+**Predict.** John’s cancelled line is worth 1,200.00. Which city’s sales will drop when you use the measure?
 
 1. On the model ribbon, select **New report**.
 2. In the **Visualizations** pane, select **Table**.
@@ -190,7 +201,7 @@ CALCULATE(
 )
 ```
 
-`CALCULATE` computes the sum with one more filter: completed lines only.
+`CALCULATE` makes the sum use `Completed` as the order status while keeping the current city or category filter. In the Pune row, both Pune and Completed shape the result.
 
 > [!IMPORTANT]
 > Save the report before every reload, or your latest visual changes are lost. If it reopens in reading view, select **Edit**.
@@ -212,7 +223,7 @@ Only Pune changes, because only Pune has a cancelled line.
 
 **Work in** · Semantic model, then report
 
-Work Pune by hand first. Its completed sales are 2,950.00.
+Work Pune by hand first. Its completed sales total **2,950.00**. The same amount gives two averages depending on what you count.
 
 | Pune order | Lines | Order value |
 |---|---|---:|
@@ -220,7 +231,12 @@ Work Pune by hand first. Its completed sales are 2,950.00.
 | 102 (Asha) | 150.00 and 1,200.00 | 1,350.00 |
 | 107 (John) | 800.00 | 800.00 |
 
-Three orders give 2,950.00 ÷ 3 = **983.33**. First, try the obvious measure and see what it divides by.
+| Question | Calculation | Pune result |
+|---|---|---:|
+| How much per sales line? | 2,950.00 ÷ 5 lines | 590.00 |
+| How much per order? | 2,950.00 ÷ 3 distinct orders | 983.33 |
+
+Build both so you can see which denominator each measure uses. The order measure counts a repeated order ID once.
 
 1. In the model, with `fact_sales_order_item` selected, add **Measure 02** with **New measure**.
 
@@ -281,13 +297,25 @@ A row with no orders would divide by zero. `DIVIDE` returns a blank value there 
 </details>
 
 > [!NOTE]
-> The total, 900.00, is not the average of the three city values. It is 6,300.00 ÷ 7, calculated again with no city filter.
+> The grand total evaluates the measure again across all cities in this visual. It divides **6,300.00 by 7 orders** to get **900.00**.
 
 ### Step 5 — Show each city's share
 
 **Work in** · Semantic model, then report
 
-A city's share is its sales divided by the sales of all cities. Each report row filters to one city, so the measure must remove that filter for the bottom number. Predict Pune's share of 6,300.00 before you build it.
+A city's share compares its sales with the sales of all cities. In the Pune row, the numerator needs the Pune filter. The denominator needs all cities while keeping the completed-sales rule.
+
+```mermaid
+flowchart LR
+    R["Pune report row"] --> K["Keep city filter"]
+    R --> A["Clear city filter"]
+    K --> S["Pune sales"]
+    A --> T["Sales across cities"]
+    S --> P["Sales share"]
+    T --> P
+```
+
+**Predict.** Which denominator should the Pune row use for its share, **2,950.00** or **6,300.00**?
 
 1. In the model, add **Measure 05**. It is deliberately incomplete.
 
@@ -314,7 +342,7 @@ RETURN
     DIVIDE(city_sales, all_city_sales)
 ```
 
-`VAR` names a value so the last line reads clearly. `REMOVEFILTERS` clears the city filter for that one value.
+`VAR` names the two values. `REMOVEFILTERS(dim_customer[city])` clears only the city filter when calculating the denominator. For Pune the measure becomes **2,950.00 ÷ 6,300.00 = 46.83%**.
 
 4. With `Sales share` still selected, find **Format** in the **Properties** pane and choose **Percentage**.
 5. Return to the report, save it, and reload the page.
@@ -335,7 +363,14 @@ RETURN
 
 **Work in** · Report
 
-One order can contain products from two categories. Order 105 has a USB Cable (Accessories) and a Mechanical Keyboard (Computing).
+One order can qualify for more than one category. Look at order 105 before you build the visual.
+
+| Product on order 105 | Its category counts the order |
+|---|---|
+| USB Cable | Accessories |
+| Mechanical Keyboard | Computing |
+
+**Predict.** This order appears in both category rows. How many times should it count in the grand total?
 
 1. In the report, select an empty area of the canvas.
 2. Add a second **Table** visual.
@@ -353,13 +388,15 @@ One order can contain products from two categories. Order 105 has a USB Cable (A
 
 The category order counts add to 9, but the total is 7. Orders 102 and 105 each appear in two categories. The total counts each order once.
 
-`Sales` adds across rows. A distinct count does not, so never add up the rows to get its total.
+Each sales line belongs to one product category, so the sales amounts add up here. An order can span categories, so the grand total counts distinct order IDs across the full set.
 
 ### Step 7 — Check the model against the table
 
 **Work in** · Semantic model for **Query 01**, then the notebook for **Cell 02**
 
-A report can look right and still use a wrong rule. Compare two independent calculations: the measures in the model, and SQL on the Gold table.
+Check the numbers in two places. **DAX Query View** runs the measures directly against the semantic model. **Cell 02** calculates the same metrics independently with SQL on the Gold data. Both use completed lines and distinct order IDs.
+
+Compare the city rows **and** the grand total. Mumbai's average happens to match even with the wrong denominator, so include Pune in your check.
 
 1. In your workspace, find `sm_ecomsphere_s27`, select **...**, then **Write DAX queries**.
 2. Paste **Query 01** and select **Run**.
@@ -420,7 +457,7 @@ SELECT SUM(f.sales_amount) AS sales, COUNT(DISTINCT f.order_id) AS orders,
 | Pune | 2,950.00 | 3 | 983.33 | 0.4683 |
 | **Total** | 6,300.00 | 7 | 900.00 | — |
 
-This proves the measures by city and in total. It does not prove the category table, which needs its own query with a join to `dim_product`.
+These checks validate the city results and overall sales, order count, and average. To verify the category visual with SQL, group by category using a join to `dim_product` and count distinct order IDs within each group.
 
 <details>
 <summary><b>Restart the lab</b></summary>
@@ -442,7 +479,7 @@ This proves the measures by city and in total. It does not prove the category ta
 <details>
 <summary><b>What is the difference between a measure and a calculated column?</b></summary>
 
-A measure is calculated when a visual asks for it, using that row's filters. A calculated column is worked out for each row of a table and saved in the model.
+A measure evaluates using the filters on the result being requested, such as Pune or the grand total. A calculated column evaluates an expression for each row of a model table.
 
 </details>
 
@@ -460,7 +497,7 @@ It removes only the city filter. To show a category's share, write a measure tha
 
 </details>
 
-**Exam note.** For DP-600, know how `CALCULATE`, `REMOVEFILTERS`, and variables change a result. The quick rule: **a measure is calculated again for every cell, using the filters on that cell.**
+**Exam note.** For DP-600, practice using `CALCULATE` and `REMOVEFILTERS` to change which data a measure can see. Before predicting a result, ask which filters apply to that cell.
 
 ## References
 
